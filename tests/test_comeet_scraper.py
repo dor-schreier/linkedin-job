@@ -117,7 +117,7 @@ class TestDiscoverComeetUrls:
         ):
             urls = discover_comeet_urls("python")
 
-        playwright_backend.search.assert_called_once()
+        assert playwright_backend.search.called
         assert len(urls) == 1
         assert "fallback-corp" in urls[0]
 
@@ -134,6 +134,104 @@ class TestDiscoverComeetUrls:
             urls = discover_comeet_urls("engineer")
 
         assert urls == []
+
+
+class TestDiscoverSkipsKnownJobs:
+    """Known jobs must be dropped during discovery, before any page is fetched."""
+
+    def _url(self, n: int) -> str:
+        return f"https://www.comeet.com/jobs/acme/XX.{n:03d}/engineer/id{n}"
+
+    def test_known_urls_are_not_returned(self):
+        from app.scrapers.comeet import comeet_job_hash, discover_comeet_urls
+
+        mock_backend = MagicMock()
+        mock_backend.search.return_value = [self._url(i) for i in range(4)]
+
+        known = {comeet_job_hash(self._url(0)), comeet_job_hash(self._url(2))}
+
+        with patch("app.scrapers.comeet.get_search_backend", return_value=mock_backend):
+            urls = discover_comeet_urls(
+                "engineer", is_known=lambda u: comeet_job_hash(u) in known
+            )
+
+        assert urls == [self._url(1), self._url(3)]
+
+    def test_pages_deeper_until_budget_of_unseen_urls_is_met(self):
+        """max_results is a budget of NEW urls: a page of all-known jobs must not end the walk."""
+        from app.scrapers.comeet import comeet_job_hash, discover_comeet_urls
+
+        page0 = [self._url(i) for i in range(3)]      # all already known
+        page1 = [self._url(i) for i in range(3, 6)]   # all new
+
+        mock_backend = MagicMock()
+        mock_backend.search.side_effect = [page0, page1, []]
+
+        known = {comeet_job_hash(u) for u in page0}
+
+        with patch("app.scrapers.comeet.get_search_backend", return_value=mock_backend):
+            urls = discover_comeet_urls(
+                "engineer", max_results=3, is_known=lambda u: comeet_job_hash(u) in known
+            )
+
+        assert urls == page1
+        # page 0 was entirely known, so discovery had to request page 1
+        assert mock_backend.search.call_count >= 2
+        offsets = [c.kwargs["offset"] for c in mock_backend.search.call_args_list]
+        assert offsets[:2] == [0, 20]
+
+    def test_stops_when_backend_ignores_offset(self):
+        """A backend that returns the same page forever must not spin for MAX_PAGES."""
+        from app.scrapers.comeet import discover_comeet_urls
+
+        mock_backend = MagicMock()
+        mock_backend.search.return_value = [self._url(0)]  # same page every time
+
+        with patch("app.scrapers.comeet.get_search_backend", return_value=mock_backend):
+            urls = discover_comeet_urls("engineer", max_results=30)
+
+        assert urls == [self._url(0)]
+        assert mock_backend.search.call_count == 2  # page 0, then page 1 yields nothing new
+
+    def test_budget_is_not_exceeded(self):
+        from app.scrapers.comeet import discover_comeet_urls
+
+        mock_backend = MagicMock()
+        mock_backend.search.return_value = [self._url(i) for i in range(10)]
+
+        with patch("app.scrapers.comeet.get_search_backend", return_value=mock_backend):
+            urls = discover_comeet_urls("engineer", max_results=4)
+
+        assert len(urls) == 4
+
+
+class TestComeetJobHash:
+    def test_hash_matches_the_hash_used_at_insert_time(self):
+        """The pre-fetch skip and the DB dedup must agree, or known jobs get re-scraped."""
+        from app.scrapers.comeet import comeet_job_hash
+        from app.scraper import _normalize_row
+
+        url = "https://www.comeet.com/jobs/acme/XX.001/senior-engineer/id1"
+        row = {
+            "title": "Senior Engineer",
+            "company": "Acme",
+            "location": "Tel Aviv",
+            "site": "comeet",
+            "job_url": url,
+        }
+        assert _normalize_row(row)["job_hash"] == comeet_job_hash(url)
+
+    def test_hash_ignores_the_title_slug(self):
+        """LLM-derived titles vary; the same posting must hash the same either way."""
+        from app.scrapers.comeet import comeet_job_hash
+
+        a = "https://www.comeet.com/jobs/acme/XX.001/senior-engineer/id1"
+        b = "https://www.comeet.com/jobs/acme/XX.001/sr-software-engineer/id1"
+        assert comeet_job_hash(a) == comeet_job_hash(b)
+
+    def test_returns_none_for_unparseable_url(self):
+        from app.scrapers.comeet import comeet_job_hash
+        assert comeet_job_hash("https://www.comeet.com/jobs/acme") is None
 
 
 class TestLooksLikeJobPage:

@@ -68,11 +68,43 @@ export function useReenrichCompanies() {
   })
 }
 
+export type CleanupState = {
+  running: boolean
+  stop_requested: boolean
+  last_run_at: string | null
+  last_result: {
+    checked: number
+    marked_inactive: number
+    errors: number
+    duration_ms: number
+    linkedin_auth_invalid: boolean
+  } | null
+}
+
 export function useCleanupRunNow() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: () => apiFetch('/api/cleanup/run', { method: 'POST' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['scheduler'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['scheduler'] })
+      qc.invalidateQueries({ queryKey: ['cleanup'] })
+    },
+  })
+}
+
+export function useCleanupStatus() {
+  return useQuery({
+    queryKey: ['cleanup', 'status'],
+    queryFn: () => apiFetch('/api/cleanup/status'),
+    refetchInterval: (query) => ((query.state.data as CleanupState | undefined)?.running ? 3_000 : false),
+  })
+}
+
+export function useCleanupStop() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => apiFetch('/api/cleanup/stop', { method: 'POST' }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['cleanup'] }),
   })
 }
 
@@ -265,7 +297,56 @@ export function useSaveSearchConfig() {
   return useMutation({
     mutationFn: (body: Record<string, unknown>) =>
       apiFetch('/api/scrape/save-config', { method: 'POST', body: JSON.stringify(body) }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['search-config'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['search-config'] })
+      qc.invalidateQueries({ queryKey: ['search-configs'] })
+    },
+  })
+}
+
+export type SearchConfigListItem = {
+  id: number
+  keywords: string | null
+  location: string | null
+  role_level: string | null
+  country: string | null
+  max_age_hours: number | null
+  results_wanted: number | null
+  is_active: boolean
+  created_at: string | null
+}
+
+export function useSearchConfigs() {
+  return useQuery({
+    queryKey: ['search-configs'],
+    queryFn: () =>
+      apiFetch('/api/search-configs').then((d) => (d?.items ?? []) as SearchConfigListItem[]),
+  })
+}
+
+export function useSetSearchConfigActive() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, isActive }: { id: number; isActive: boolean }) =>
+      apiFetch(`/api/search-configs/${id}/active`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: isActive }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['search-configs'] })
+      qc.invalidateQueries({ queryKey: ['search-config'] })
+    },
+  })
+}
+
+export function useDeleteSearchConfig() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => apiFetch(`/api/search-configs/${id}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['search-configs'] })
+      qc.invalidateQueries({ queryKey: ['search-config'] })
+    },
   })
 }
 

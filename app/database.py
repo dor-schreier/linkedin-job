@@ -356,6 +356,7 @@ def init_db():
             "ALTER TABLE scrape_logs ADD COLUMN filter_remote INTEGER",
             "ALTER TABLE scrape_logs ADD COLUMN jobs_scored INTEGER",
             "ALTER TABLE scrape_logs ADD COLUMN score_failed INTEGER",
+            "ALTER TABLE scrape_logs ADD COLUMN search_keywords VARCHAR(255)",
         ]:
             try:
                 conn.execute(text(col))

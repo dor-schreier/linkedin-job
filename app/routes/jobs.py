@@ -3,7 +3,7 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -109,12 +109,12 @@ def jobs_list(
     request: Request,
     status: Optional[str] = None,
     company: Optional[str] = None,
-    location: Optional[str] = None,
+    location: Optional[list[str]] = Query(None),
     salary_min: Optional[str] = None,
     sort: Optional[str] = None,
     fresh_only: Optional[str] = None,
     hide_rated: Optional[str] = None,
-    sector: Optional[str] = None,
+    sector: Optional[list[str]] = Query(None),
     company_type: Optional[str] = None,
     source: Optional[str] = None,
     show_inactive: Optional[str] = None,
@@ -153,8 +153,8 @@ def jobs_list(
             raise HTTPException(status_code=422, detail="salary_min must be numeric")
 
     company_list = [c.strip() for c in company.split(",") if c.strip()] if company else None
-    location_list = [l.strip() for l in location.split(",") if l.strip()] if location else None
-    sector_list = [s.strip() for s in sector.split(",") if s.strip()] if sector else None
+    location_list = [l.strip() for l in location if l.strip()] if location else None
+    sector_list = [s.strip() for s in sector if s.strip()] if sector else None
     title_include_list = [t.strip() for t in title_include.split(",") if t.strip()] if title_include else None
     title_exclude_list = [t.strip() for t in title_exclude.split(",") if t.strip()] if title_exclude else None
 
@@ -249,7 +249,8 @@ def jobs_list(
     unscored_count = repo.count_unscored_jobs()
     new_since_last_visit = repo.count_new_since(last_visit_ts) if last_visit_ts else total_jobs
 
-    from app.routes.scrape import _scrape_status
+    from app.services.cancellation import SCRAPE
+    _scrape_status = SCRAPE.snapshot()
     scraper_running = _scrape_status.get("running", False)
     last_result = _scrape_status.get("last_result")
 
@@ -353,8 +354,8 @@ def score_job(job_id: int, db: Session = Depends(get_session)):
 
 @router.get("/jobs/scrape-status", response_model=ScrapeRunningResponse, tags=["jobs"])
 def jobs_scrape_status():
-    from app.routes.scrape import _scrape_status
-    return JSONResponse({"running": bool(_scrape_status.get("running", False))})
+    from app.services.cancellation import SCRAPE
+    return JSONResponse({"running": SCRAPE.is_running()})
 
 
 @router.get("/jobs/tracker", tags=["jobs"])
@@ -393,7 +394,9 @@ def add_job_by_url(body: AddJobByUrlRequest, db: Session = Depends(get_session))
     if not url:
         raise HTTPException(status_code=422, detail="url is required")
 
-    text, is_active = _fetch_description_from_url(url)
+    # User-initiated fetch: use a visible browser so LinkedIn is less likely to
+    # trip bot detection on the manually pasted URL.
+    text, is_active = _fetch_description_from_url(url, headless=False)
     if not text:
         raise HTTPException(status_code=422, detail="Could not read that page — check the URL or try again")
 
@@ -659,8 +662,13 @@ def _fetch_via_requests(url: str, timeout_s: int) -> tuple[Optional[str], Option
         return None, None
 
 
-def _fetch_via_playwright_linkedin(url: str) -> tuple[Optional[str], Optional[bool]]:
-    """Fetch a LinkedIn job page using Playwright + li_at session cookie."""
+def _fetch_via_playwright_linkedin(url: str, headless: bool = True) -> tuple[Optional[str], Optional[bool]]:
+    """Fetch a LinkedIn job page using Playwright + li_at session cookie.
+
+    A visible (non-headless) browser trips LinkedIn's bot detection far less often,
+    so callers triggered by an explicit user action (e.g. manual add-by-URL) pass
+    headless=False.
+    """
     import os
     import time
     import logging
@@ -669,7 +677,7 @@ def _fetch_via_playwright_linkedin(url: str) -> tuple[Optional[str], Optional[bo
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(headless=headless)
             context = browser.new_context(
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -701,14 +709,17 @@ def _fetch_via_playwright_linkedin(url: str) -> tuple[Optional[str], Optional[bo
         return None, None
 
 
-def _fetch_description_from_url(url: str, timeout_s: int = 15) -> tuple[Optional[str], Optional[bool]]:
+def _fetch_description_from_url(
+    url: str, timeout_s: int = 15, headless: bool = True
+) -> tuple[Optional[str], Optional[bool]]:
     """Fetch job description from apply_url. Returns (text, is_active).
 
     LinkedIn is always fetched via Playwright (JS-rendered; plain requests returns a stub
-    that lacks both the description and the 'no longer accepting' signal).
+    that lacks both the description and the 'no longer accepting' signal). Pass headless=False
+    for user-initiated fetches so LinkedIn is less likely to flag the browser as a bot.
     """
     if "linkedin.com" in url:
-        return _fetch_via_playwright_linkedin(url)
+        return _fetch_via_playwright_linkedin(url, headless=headless)
     return _fetch_via_requests(url, timeout_s)
 
 

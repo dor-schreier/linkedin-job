@@ -1,11 +1,12 @@
 """Comeet job scraper — discovery via Google site search + LLM-driven extraction."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import time
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
@@ -21,6 +22,7 @@ from app.services.llm_service import extract_comeet_job_fields
 from app.scrapers.search_backends import (
     GoogleScrapeBackend,
     PlaywrightGoogleBackend,
+    SearchBackend,
     SearchBackendBlocked,
     get_search_backend,
 )
@@ -71,6 +73,19 @@ def _comeet_identity(url: str) -> Optional[str]:
     return None
 
 
+def comeet_job_hash(url: str) -> Optional[str]:
+    """Return the dedup hash for a Comeet job URL, or None if the URL doesn't parse.
+
+    The identity is derivable from the URL alone, so a job can be recognised as
+    already-known before it is fetched. `app.scraper._normalize_row` uses this same
+    function, so the pre-fetch check and the post-scrape DB hash always agree.
+    """
+    identity = _comeet_identity(url)
+    if identity is None:
+        return None
+    return hashlib.sha256(f"comeet|{identity}".encode()).hexdigest()
+
+
 def _slug_to_company(slug: str) -> str:
     """Convert URL slug (e.g. 'acme-corp') to display name ('Acme Corp')."""
     return " ".join(word.capitalize() for word in slug.replace("-", " ").split())
@@ -88,55 +103,107 @@ def _slug_to_title(url: str) -> str:
 
 
 _DEFAULT_MAX_RESULTS = int(os.getenv("VERTEX_AI_MAX_RESULTS", "30"))
+_PAGE_SIZE = int(os.getenv("COMEET_DISCOVERY_PAGE_SIZE", "20"))
+_MAX_PAGES = int(os.getenv("COMEET_DISCOVERY_MAX_PAGES", "5"))
+
+
+def _select_backend(query: str) -> "tuple[Optional[SearchBackend], list[str]]":
+    """Return the first backend in the chain that answers page 0, plus that page's URLs.
+
+    Chain order: configured primary → GoogleScrapeBackend → PlaywrightGoogleBackend.
+    Returns (None, []) when every backend is blocked. An empty page-0 result is treated
+    as a silent block, so the next backend gets a turn.
+    """
+    primary = get_search_backend()
+    fixed_fallbacks = [GoogleScrapeBackend(), PlaywrightGoogleBackend()]
+    chain = [primary] + [b for b in fixed_fallbacks if type(b) is not type(primary)]
+
+    for backend in chain:
+        name = type(backend).__name__
+        try:
+            results = backend.search(query, _PAGE_SIZE, offset=0)
+            if not results:
+                logger.warning(
+                    "comeet discovery: %s returned 0 results for %r — trying next", name, query
+                )
+                raise SearchBackendBlocked("0 results (possible silent block)")
+            logger.info("comeet discovery: %s returned %d raw URLs for %r", name, len(results), query)
+            return backend, results
+        except SearchBackendBlocked as exc:
+            logger.warning("comeet discovery: %s blocked (%s) — trying next backend", name, exc)
+
+    logger.warning("comeet discovery: all backends exhausted for %r — skipping keyword", query)
+    return None, []
 
 
 def discover_comeet_urls(
     keyword: str,
     max_results: int = _DEFAULT_MAX_RESULTS,
     request_delay_ms: int = _DEFAULT_DELAY_MS,
+    is_known: Optional[Callable[[str], bool]] = None,
 ) -> list[str]:
-    """Search for Comeet job URLs matching a keyword.
+    """Search for Comeet job URLs matching a keyword, skipping ones already collected.
 
-    Tries backends in order: configured primary → GoogleScrapeBackend
-    → PlaywrightGoogleBackend. Returns a deduped list of comeet.com/jobs/... URLs.
+    `max_results` is a budget of *unseen* URLs, not of raw search hits: result pages are
+    pulled until that many previously-unknown job URLs are found, the backend runs out, or
+    `COMEET_DISCOVERY_MAX_PAGES` is reached. `is_known` receives a job URL and returns True
+    when it is already in the DB; when omitted, nothing is filtered out.
+
+    Returns a deduped list of comeet.com/jobs/... URLs.
     """
     query = f"site:comeet.com/jobs/ {keyword}"
-    primary = get_search_backend()
 
-    # Build fallback chain: primary first, then fixed fallbacks (skipping duplicates)
-    fixed_fallbacks = [GoogleScrapeBackend(), PlaywrightGoogleBackend()]
-    chain = [primary] + [b for b in fixed_fallbacks if type(b) is not type(primary)]
-
-    raw_urls: list[str] = []
-    for backend in chain:
-        name = type(backend).__name__
-        try:
-            results = backend.search(query, max_results)
-            if not results:
-                logger.warning("comeet discovery: %s returned 0 results for %r — trying next", name, query)
-                raise SearchBackendBlocked("0 results (possible silent block)")
-            raw_urls = results
-            logger.info("comeet discovery: %s returned %d raw URLs for %r", name, len(results), query)
-            break
-        except SearchBackendBlocked as exc:
-            logger.warning("comeet discovery: %s blocked (%s) — trying next backend", name, exc)
-    else:
-        logger.warning("comeet discovery: all backends exhausted for %r — skipping keyword", query)
-        return []
-
-    seen: set[str] = set()
+    seen_raw: set[str] = set()
     urls: list[str] = []
     rejected_samples: list[str] = []
-    for url in raw_urls:
-        if _is_comeet_job_url(url) and url not in seen:
-            seen.add(url)
+    raw_total = 0
+    known_skipped = 0
+
+    backend, raw_urls = _select_backend(query)
+    if backend is None:
+        return []
+    name = type(backend).__name__
+
+    for page in range(_MAX_PAGES):
+        if page > 0:
+            try:
+                raw_urls = backend.search(query, _PAGE_SIZE, offset=page * _PAGE_SIZE)
+            except SearchBackendBlocked as exc:
+                logger.warning("comeet discovery: %s blocked on page %d (%s) — stopping", name, page, exc)
+                break
+            if not raw_urls:
+                logger.info("comeet discovery: %s exhausted after page %d for %r", name, page, query)
+                break
+
+        # A backend that ignores `offset` hands back the same page forever — if nothing on
+        # this page is new, there is nothing deeper to reach, so stop rather than spin.
+        fresh: list[str] = []
+        for url in raw_urls:
+            if url not in seen_raw and url not in fresh:
+                fresh.append(url)
+        if not fresh:
+            logger.info("comeet discovery: %s returned no new URLs on page %d — stopping", name, page)
+            break
+        seen_raw.update(fresh)
+        raw_total += len(fresh)
+
+        for url in fresh:
+            if not _is_comeet_job_url(url):
+                if len(rejected_samples) < 5:
+                    rejected_samples.append(url)
+                continue
+            if is_known is not None and is_known(url):
+                known_skipped += 1
+                continue
             urls.append(url)
-        elif url not in seen and len(rejected_samples) < 5:
-            rejected_samples.append(url)
+
+        if len(urls) >= max_results:
+            urls = urls[:max_results]
+            break
 
     logger.info(
-        "discover_comeet_urls: keyword=%r raw=%d job_urls=%d rejected_samples=%s",
-        keyword, len(raw_urls), len(urls), rejected_samples,
+        "discover_comeet_urls: keyword=%r raw=%d known_skipped=%d new_job_urls=%d rejected_samples=%s",
+        keyword, raw_total, known_skipped, len(urls), rejected_samples,
     )
     return urls
 
@@ -403,13 +470,24 @@ def scrape_comeet_job(url: str, timeout_s: int = 20) -> Optional[dict]:
 def comeet_search(
     keywords: list[str],
     max_results_per_keyword: int = _DEFAULT_MAX_RESULTS,
+    is_known: Optional[Callable[[str], bool]] = None,
+    stop_event=None,
 ) -> "tuple[pd.DataFrame, dict]":
     """Orchestrate Comeet discovery and scraping for all keywords.
+
+    `is_known(url)` should return True for jobs already in the DB; those are dropped
+    during discovery so they are never fetched. Known URLs found across keywords in this
+    same run are skipped too, so each job is rendered at most once per run.
+
+    `stop_event` is checked between keywords and between URLs; whatever was parsed
+    before the stop is returned.
 
     Returns (df, stats) where df is in JobSpy column shape with site='comeet'
     and stats is {"discovered": int, "parsed": int, "failed": int}.
     """
     import pandas as pd
+
+    from app.services.cancellation import sleep_or_stop
 
     delay_ms = _DEFAULT_DELAY_MS
     all_rows: list[dict] = []
@@ -417,13 +495,37 @@ def comeet_search(
     parsed_total = 0
     failed_total = 0
 
+    # Jobs already scraped earlier in this run — a posting matching two keywords would
+    # otherwise be rendered twice, since the DB check can't see the current run's work.
+    scraped_this_run: set[str] = set()
+
+    def _is_known(url: str) -> bool:
+        job_hash = comeet_job_hash(url)
+        if job_hash is not None and job_hash in scraped_this_run:
+            return True
+        return is_known(url) if is_known is not None else False
+
+    def _stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
     for keyword in keywords:
-        urls = discover_comeet_urls(keyword, max_results=max_results_per_keyword)
+        if _stopped():
+            logger.info("comeet_search: stop requested — skipping remaining keywords")
+            break
+
+        urls = discover_comeet_urls(
+            keyword, max_results=max_results_per_keyword, is_known=_is_known
+        )
         discovered_total += len(urls)
-        logger.info("comeet_search: keyword=%r discovered=%d urls", keyword, len(urls))
+        logger.info("comeet_search: keyword=%r discovered=%d new urls", keyword, len(urls))
 
         for url in urls:
-            time.sleep(delay_ms / 1000)
+            job_hash = comeet_job_hash(url)
+            if job_hash is not None:
+                scraped_this_run.add(job_hash)
+            if not sleep_or_stop(delay_ms / 1000, stop_event):
+                logger.info("comeet_search: stop requested — skipping remaining urls")
+                break
             job = scrape_comeet_job(url)
             if job is None:
                 failed_total += 1

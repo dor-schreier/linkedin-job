@@ -32,12 +32,20 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     log_file = configure_logging()
     logger.info("Session started — log file: %s", log_file)
+    # SHUTDOWN is a module global; clear it so an app restarted in-process
+    # (tests, reloader) doesn't cancel every task the moment it starts.
+    from app.services.cancellation import SHUTDOWN
+    SHUTDOWN.clear()
     init_db()
     from app.database import SessionLocal
     from app.repository import JobRepository
     from app.services import scheduler as sched_service
     with SessionLocal() as session:
         repo = JobRepository(session)
+        # A hard kill leaves the in-flight run stuck at status="running" forever.
+        orphans = repo.mark_running_scrape_logs_interrupted()
+        if orphans:
+            logger.warning("Marked %d orphaned scrape log(s) as interrupted", orphans)
         cfg = repo.get_scheduler_config()
         if cfg.is_enabled:
             sched_service.start_scheduler(interval_hours=cfg.interval_hours)
@@ -49,7 +57,14 @@ async def lifespan(app: FastAPI):
         logger.warning("LLM health check failed — provider=%s model=%s error=%s",
                        _health["provider"], _health["model"], _health["error"])
     yield
-    logger.info("Session ending")
+    logger.info("Session ending — signalling in-flight tasks to stop")
+    from app.services import cancellation
+    exited = cancellation.request_shutdown(timeout=5.0)
+    for task, clean in exited.items():
+        if clean:
+            logger.info("%s exited cleanly", task)
+        else:
+            logger.warning("%s did not exit within 5s — abandoning its daemon thread", task)
     sched_service.stop_scheduler()
 
 

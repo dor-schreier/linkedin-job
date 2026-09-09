@@ -90,6 +90,22 @@ class SearchConfigPageResponse(BaseModel):
     min_salary: Optional[int] = None
 
 
+class SearchConfigListItem(BaseModel):
+    id: int
+    keywords: Optional[str] = None
+    location: Optional[str] = None
+    role_level: Optional[str] = None
+    country: Optional[str] = None
+    max_age_hours: Optional[int] = None
+    results_wanted: Optional[int] = None
+    is_active: bool = True
+    created_at: Optional[datetime] = None
+
+
+class SearchConfigListResponse(BaseModel):
+    items: list[SearchConfigListItem] = []
+
+
 class ProposedProfileFields(BaseModel):
     linkedin_url: Optional[str] = None
     current_title: Optional[str] = None

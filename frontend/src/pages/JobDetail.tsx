@@ -5,6 +5,7 @@ import Layout from '../components/Layout'
 import Card from '../components/ui/Card'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
+import Markdown from '../components/ui/Markdown'
 import InterviewModal, { type InterviewData, type InterviewModalState } from '../components/InterviewModal'
 import { useJobInterviews, useToggleJobTarget } from '../api/queries'
 import client from '../api/client'
@@ -691,9 +692,9 @@ export default function JobDetail() {
         {activeTab === 'description' && (
           <Card title="Job Description">
             {job.description ? (
-              <pre className="text-sm text-on-surface-variant whitespace-pre-wrap font-sans leading-relaxed">
-                {job.description}
-              </pre>
+              <div className="max-h-[60vh] overflow-y-auto pr-2">
+                <Markdown>{job.description}</Markdown>
+              </div>
             ) : (
               <p className="text-sm text-outline">No description available.</p>
             )}

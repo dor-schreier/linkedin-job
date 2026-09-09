@@ -50,6 +50,7 @@ Self-hosted job search automation platform. FastAPI backend with Jinja2/HTMX fro
 
 ```
 LLM_PROVIDER=ollama|groq|vertexai
+LLM_TIMEOUT_SECONDS=60          # per-request timeout (Groq/Ollama); bounds how long a scrape Stop can be delayed
 GROQ_API_KEY=...
 GROQ_FIT_MODEL=llama-3.1-8b-instant
 GROQ_RECOMMEND_MODEL=llama-3.3-70b-versatile

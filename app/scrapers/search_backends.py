@@ -14,13 +14,15 @@ class SearchBackendBlocked(Exception):
 
 @runtime_checkable
 class SearchBackend(Protocol):
-    def search(self, query: str, max_results: int) -> list[str]: ...
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]: ...
 
 
 class DdgsBackend:
     """Primary backend using DuckDuckGo Search (ddgs library — no API key required)."""
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
+        if offset:
+            return []  # ddgs exposes no result offset — cannot page
         try:
             from ddgs import DDGS  # type: ignore
         except ImportError as exc:
@@ -42,7 +44,9 @@ class DdgsBackend:
 class GoogleScrapeBackend:
     """Fallback backend using googlesearch-python library."""
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
+        if offset:
+            return []  # googlesearch-python exposes no start index — cannot page
         try:
             from googlesearch import search  # type: ignore
         except ImportError as exc:
@@ -63,7 +67,7 @@ class GoogleScrapeBackend:
 class PlaywrightGoogleBackend:
     """Last-resort backend using headless Chromium via Playwright."""
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -73,7 +77,10 @@ class PlaywrightGoogleBackend:
 
         import urllib.parse
 
-        search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}&num={max_results}"
+        search_url = (
+            f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}"
+            f"&num={max_results}&start={offset}"
+        )
         urls: list[str] = []
 
         with sync_playwright() as p:
@@ -106,7 +113,7 @@ class SerpApiBackend:
     def __init__(self):
         self.api_key = os.getenv("SERPAPI_KEY", "")
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
         raise NotImplementedError("SerpAPI backend not yet implemented — see .specs/comeet-scraper.md")
 
 
@@ -120,7 +127,7 @@ class GoogleCseBackend:
         self.api_key = os.getenv("GOOGLE_CSE_KEY", "")
         self.cx = os.getenv("GOOGLE_CSE_CX", "")
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
         import requests as _requests
 
         if not self.api_key or not self.cx:
@@ -128,8 +135,8 @@ class GoogleCseBackend:
 
         urls: list[str] = []
         fetched = 0
-        # CSE uses 1-based start index; max 100 results total
-        cap = min(max_results, 100)
+        # CSE uses a 1-based start index and refuses start > 100
+        cap = min(max_results, max(0, 100 - offset))
         while fetched < cap:
             batch = min(self._PAGE_SIZE, cap - fetched)
             params = {
@@ -137,7 +144,7 @@ class GoogleCseBackend:
                 "cx": self.cx,
                 "q": query,
                 "num": batch,
-                "start": fetched + 1,
+                "start": offset + fetched + 1,
             }
             try:
                 resp = _requests.get(self._BASE_URL, params=params, timeout=15)
@@ -186,7 +193,7 @@ class VertexAiSearchBackend:
         self.data_store_id = os.getenv("VERTEX_AI_DATA_STORE_ID", "")
         self.engine_id = os.getenv("VERTEX_AI_ENGINE_ID", "")
 
-    def search(self, query: str, max_results: int) -> list[str]:
+    def search(self, query: str, max_results: int, offset: int = 0) -> list[str]:
         if not self.project or not (self.data_store_id or self.engine_id):
             raise SearchBackendBlocked(
                 "VertexAiSearchBackend not configured — set GOOGLE_CLOUD_PROJECT and VERTEX_AI_DATA_STORE_ID"
@@ -228,7 +235,7 @@ class VertexAiSearchBackend:
         )
 
         urls: list[str] = []
-        offset = 0
+        cursor = offset
 
         try:
             while len(urls) < cap:
@@ -237,7 +244,7 @@ class VertexAiSearchBackend:
                     serving_config=serving_config,
                     query=query,
                     page_size=batch_size,
-                    offset=offset,
+                    offset=cursor,
                 )
                 if query_expansion_spec is not None:
                     kwargs["query_expansion_spec"] = query_expansion_spec
@@ -253,14 +260,17 @@ class VertexAiSearchBackend:
 
                 urls.extend(batch_urls)
                 logger.debug(
-                    "VertexAiSearchBackend offset=%d returned=%d total=%d",
-                    offset,
+                    "VertexAiSearchBackend offset=%d requested=%d returned=%d total=%d",
+                    cursor,
+                    batch_size,
                     len(batch_urls),
                     len(urls),
                 )
-                if not batch_urls:
-                    break
-                offset += self._PAGE_SIZE
+                # Advance by what came back, not by what we asked for — a page that
+                # returns fewer docs than requested would otherwise leave a gap.
+                cursor += len(batch_urls)
+                if len(batch_urls) < batch_size:
+                    break  # short page — no more results to fetch
 
             return urls
         except google_exceptions.PermissionDenied as exc:

@@ -8,6 +8,7 @@ from typing import Optional
 
 from app.database import SessionLocal
 from app.repository import JobRepository
+from app.services.cancellation import run_cancellable
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,43 @@ ROLE_LEVEL_TERMS: dict[str, list[str]] = {
     "director": ["Director of Engineering", "Director"],
     "vp": ["VP of Engineering", "VP Engineering"],
 }
+
+
+def _jobspy_raw_logging_enabled() -> bool:
+    """True when JOBSPY_RAW_LOG env flag is set to a truthy value."""
+    import os
+    return os.getenv("JOBSPY_RAW_LOG", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dump_jobspy_raw(df, search_term: str, sites: list[str], index: int) -> None:
+    """Write the pure JobSpy DataFrame response to logs/jobspy_raw/ as JSON.
+
+    Gated by the JOBSPY_RAW_LOG env flag (checked by the caller). Best-effort:
+    failures are logged but never propagate into the scrape.
+    """
+    try:
+        import os
+        from datetime import datetime
+        from pathlib import Path
+
+        out_dir = Path(os.getenv("JOBSPY_RAW_LOG_DIR", "logs/jobspy_raw"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now()
+        safe_term = re.sub(r"[^A-Za-z0-9]+", "_", (search_term or "all"))[:40].strip("_") or "all"
+        path = out_dir / f"jobspy-{now.strftime('%Y%m%d-%H%M%S')}-{index:02d}-{safe_term}.json"
+        payload = {
+            "timestamp": now.isoformat(),
+            "search_term": search_term,
+            "sites": sites,
+            "row_count": int(len(df)),
+            "columns": list(df.columns),
+            # to_json round-trips dates/NaN safely; reload so the file is pretty-printed
+            "rows": json.loads(df.to_json(orient="records", date_format="iso", default_handler=str)),
+        }
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.info("JobSpy raw response logged: %s (%d rows)", path, len(df))
+    except Exception as exc:
+        logger.warning("Failed to log JobSpy raw response: %s", exc, exc_info=True)
 
 
 def build_search_terms(config) -> list[str]:
@@ -143,14 +181,21 @@ def _normalize_row(row: dict) -> Optional[dict]:
     salary_min = _numeric(row.get("min_amount"))
     salary_max = _numeric(row.get("max_amount"))
 
-    from app.scrapers.comeet import _comeet_identity, _is_comeet_job_url
+    # JobSpy provides a stable, site-prefixed job id (e.g. "li-4431018686").
+    # Prefer it so postings under recycled placeholder names ("Stealth Startup")
+    # don't collide on the legacy title|company|location hash.
+    jobspy_id = _str(row.get("id"))
+
+    from app.scrapers.comeet import comeet_job_hash, _is_comeet_job_url
     if source == "comeet" or _is_comeet_job_url(apply_url):
-        identity = _comeet_identity(apply_url)
-        if identity:
-            job_hash = hashlib.sha256(f"comeet|{identity}".encode()).hexdigest()
+        comeet_hash = comeet_job_hash(apply_url)
+        if comeet_hash:
+            job_hash = comeet_hash
         else:
             logger.warning("_normalize_row: could not parse Comeet URL %r — falling back to legacy hash", apply_url)
             job_hash = _compute_hash(title, company, location)
+    elif jobspy_id:
+        job_hash = hashlib.sha256(f"jobspy|{jobspy_id}".encode()).hexdigest()
     else:
         job_hash = _compute_hash(title, company, location)
 
@@ -418,6 +463,10 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
     try:
         import pandas as pd
         from jobspy import scrape_jobs  # import inside function for easier mocking
+        from app.scrapers.jobspy_patch import apply_jobspy_patches
+
+        # Recovers date_posted on LinkedIn cards younger than ~24h (see module docstring).
+        apply_jobspy_patches()
 
         # Merge target-derived search terms when similarity is enabled
         _extra = []
@@ -467,11 +516,24 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                 except Exception:
                     pass
 
+        def _stopped() -> bool:
+            return stop_event is not None and stop_event.is_set()
+
+        def _note_stop() -> None:
+            logger.info("Scrape stop requested — winding down.")
+            _cb({"phase": "stopping"})
+
         _cb({"phase": "fetching", "fetch_sources": {}})
 
+        stopped = False
         all_dfs = []
+        raw_log_enabled = _jobspy_raw_logging_enabled()
         if jobspy_sites:
-            for search_term in search_terms:
+            for term_index, search_term in enumerate(search_terms):
+                if _stopped():
+                    stopped = True
+                    _note_stop()
+                    break
                 logger.info(
                     "Scraping jobs: search_term=%r location=%r country=%r hours_old=%r results_wanted=%r sites=%r",
                     search_term,
@@ -481,33 +543,70 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                     results_wanted,
                     jobspy_sites,
                 )
-                df_part = scrape_jobs(
-                    site_name=jobspy_sites,
-                    search_term=search_term,
-                    location=getattr(config, "location", "") or "",
-                    country_indeed=country,
-                    is_remote=is_remote_param,
-                    hours_old=max_age_hours,
-                    job_type=JOB_TYPE,
-                    results_wanted=results_wanted,
-                    verbose=0,
-                    linkedin_fetch_description=True,
+                # JobSpy blocks with no cancel hook, so run it on a daemon thread we
+                # can walk away from; a Stop mid-fetch returns within ~250ms.
+                done, df_part = run_cancellable(
+                    lambda term=search_term: scrape_jobs(
+                        site_name=jobspy_sites,
+                        search_term=term,
+                        location=getattr(config, "location", "") or "",
+                        country_indeed=country,
+                        is_remote=is_remote_param,
+                        hours_old=max_age_hours,
+                        job_type=JOB_TYPE,
+                        results_wanted=results_wanted,
+                        verbose=0,
+                        linkedin_fetch_description=True,
+                    ),
+                    stop_event,
+                    label=f"jobspy:{search_term}",
                 )
+                if not done:
+                    stopped = True
+                    _note_stop()
+                    break
+                if raw_log_enabled:
+                    _dump_jobspy_raw(df_part, search_term, jobspy_sites, term_index)
                 all_dfs.append(df_part)
 
         # Comeet integration
         comeet_discovered = 0
         comeet_parsed = 0
         comeet_failed = 0
-        if run_comeet:
+        if run_comeet and not stopped:
             try:
-                from app.scrapers.comeet import comeet_search
-                comeet_df, comeet_stats = comeet_search(search_terms)
-                comeet_discovered = comeet_stats.get("discovered", 0)
-                comeet_parsed = comeet_stats.get("parsed", 0)
-                comeet_failed = comeet_stats.get("failed", 0)
-                if not comeet_df.empty:
-                    all_dfs.append(comeet_df)
+                from app.scrapers.comeet import comeet_search, comeet_job_hash
+
+                # A Comeet job's dedup hash comes from its URL alone, so we can drop
+                # already-collected postings during discovery instead of paying for a
+                # Playwright render + LLM extraction only to discard the row later.
+                with SessionLocal() as _comeet_sess:
+                    known_hashes = JobRepository(_comeet_sess).get_job_hashes(source="comeet")
+                logger.info("Comeet: %d known job hashes loaded for pre-fetch dedup", len(known_hashes))
+
+                def _comeet_is_known(url: str) -> bool:
+                    job_hash = comeet_job_hash(url)
+                    return job_hash is not None and job_hash in known_hashes
+
+                # comeet_search honours stop_event internally; run_cancellable is the
+                # outer guard so a wedged Playwright render can't pin the scrape.
+                done, comeet_out = run_cancellable(
+                    lambda: comeet_search(
+                        search_terms, is_known=_comeet_is_known, stop_event=stop_event
+                    ),
+                    stop_event,
+                    label="comeet",
+                )
+                if not done:
+                    stopped = True
+                    _note_stop()
+                else:
+                    comeet_df, comeet_stats = comeet_out
+                    comeet_discovered = comeet_stats.get("discovered", 0)
+                    comeet_parsed = comeet_stats.get("parsed", 0)
+                    comeet_failed = comeet_stats.get("failed", 0)
+                    if not comeet_df.empty:
+                        all_dfs.append(comeet_df)
             except Exception as _comeet_exc:
                 logger.warning("Comeet scrape failed, continuing without Comeet results: %s", _comeet_exc, exc_info=True)
 
@@ -577,11 +676,10 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
             except Exception as _exc:
                 logger.debug("Similarity setup skipped: %s", _exc)
 
-            stopped = False
             for _, row_series in df.iterrows():
-                if stop_event is not None and stop_event.is_set():
-                    logger.info("Scrape stop requested — breaking out of per-row loop.")
+                if _stopped():
                     stopped = True
+                    _note_stop()
                     break
                 rows_done += 1
                 row = row_series.to_dict()
@@ -616,6 +714,13 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                     evaluate_job_on_insert(session, created)
                 except Exception as _exc:
                     logger.warning("Reject rule evaluation failed for job_id=%s: %s", created.id, _exc)
+
+                # A single row costs 10s+ of LLM calls, so stop is checked before each
+                # sub-step rather than only at the top of the row.
+                if _stopped():
+                    stopped = True
+                    _note_stop()
+                    break
 
                 # Company enrichment (cached per normalized company name)
                 _company_name = normalized.get("company", "")
@@ -668,6 +773,10 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                     continue
 
                 if not skip_intelligence:
+                    if _stopped():
+                        stopped = True
+                        _note_stop()
+                        break
                     try:
                         from app.services.llm_service import extract_job_intelligence
                         result = extract_job_intelligence(created)
@@ -686,6 +795,10 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                     if profile is None:
                         score_skipped += 1
                     else:
+                        if _stopped():
+                            stopped = True
+                            _note_stop()
+                            break
                         try:
                             from app.services.llm_service import get_enhanced_fit_score
                             score_result = get_enhanced_fit_score(created, profile)
@@ -715,6 +828,10 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                             score_failed += 1
 
                 # Similarity scoring
+                if _stopped():
+                    stopped = True
+                    _note_stop()
+                    break
                 if _sim_profile is not None and _sim_weights is not None:
                     try:
                         _sim_result = _compute_sim(created, _sim_profile, _sim_weights)
@@ -730,7 +847,7 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
                 _row_cb()
 
             _cb({
-                "phase": "done",
+                "phase": "stopped" if stopped else "done",
                 "fetch_sources": fetch_sources,
                 "rows_total": rows_total_filtered,
                 "rows_done": rows_done,
@@ -744,10 +861,11 @@ def run_scrape(config, skip_intelligence: bool = False, sites: Optional[list[str
             notifications_created = match_new_jobs_to_watch_rules(session, inserted_ids)
 
         logger.info(
-            "Scrape complete: total=%d inserted=%d skipped=%d remote_filtered=%d "
+            "Scrape %s: total=%d inserted=%d skipped=%d remote_filtered=%d "
             "blocked_companies=%d exclude_keywords=%d min_salary=%d "
             "notifications=%d scored=%d score_skipped=%d score_failed=%d "
             "comeet_discovered=%d comeet_parsed=%d comeet_failed=%d",
+            "stopped" if stopped else "complete",
             total_scraped,
             inserted,
             skipped,

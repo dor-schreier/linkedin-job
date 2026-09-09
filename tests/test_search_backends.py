@@ -210,25 +210,27 @@ class TestVertexAiSearchBackend:
 
     def test_pagination_makes_multiple_requests(self, vertex_env, monkeypatch):
         monkeypatch.setenv("VERTEX_AI_QUERY_EXPANSION", "disabled")
-        monkeypatch.setenv("VERTEX_AI_MAX_RESULTS", "30")
+        monkeypatch.setenv("VERTEX_AI_MAX_RESULTS", "45")
 
-        page1 = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(10)]
-        page2 = [_make_vertex_result(f"https://comeet.com/jobs/b/XX.{i}/dev/id{i}") for i in range(10)]
+        # Full pages (== _PAGE_SIZE) mean "more results available"; the short final
+        # page ends the walk. Offsets must advance by the count actually returned.
+        page1 = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(20)]
+        page2 = [_make_vertex_result(f"https://comeet.com/jobs/b/XX.{i}/dev/id{i}") for i in range(20)]
         page3 = [_make_vertex_result(f"https://comeet.com/jobs/c/XX.{i}/dev/id{i}") for i in range(5)]
 
         with patch("google.cloud.discoveryengine_v1.SearchServiceClient") as MockClient:
             MockClient.return_value.search.side_effect = [iter(page1), iter(page2), iter(page3)]
-            result = VertexAiSearchBackend().search("engineer", max_results=25)
+            result = VertexAiSearchBackend().search("engineer", max_results=45)
 
         assert MockClient.return_value.search.call_count == 3
         offsets = [call.args[0].offset for call in MockClient.return_value.search.call_args_list]
-        assert offsets == [0, 10, 20]
-        assert len(result) == 25
+        assert offsets == [0, 20, 40]
+        assert len(result) == 45
 
     def test_pagination_stops_when_fewer_results_than_batch(self, vertex_env, monkeypatch):
         monkeypatch.setenv("VERTEX_AI_QUERY_EXPANSION", "disabled")
 
-        page1 = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(10)]
+        page1 = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(20)]
         page2 = [_make_vertex_result(f"https://comeet.com/jobs/b/XX.{i}/dev/id{i}") for i in range(3)]
 
         with patch("google.cloud.discoveryengine_v1.SearchServiceClient") as MockClient:
@@ -236,7 +238,37 @@ class TestVertexAiSearchBackend:
             result = VertexAiSearchBackend().search("engineer", max_results=30)
 
         assert MockClient.return_value.search.call_count == 2
-        assert len(result) == 13
+        assert len(result) == 23
+
+    def test_pagination_does_not_skip_results_after_a_short_page(self, vertex_env, monkeypatch):
+        """A page returning fewer docs than requested must not leave a gap in offsets.
+
+        Regression: the walk used to advance by _PAGE_SIZE regardless of how many docs
+        came back, so a 10-doc response to a 20-doc request skipped results 10-19.
+        """
+        monkeypatch.setenv("VERTEX_AI_QUERY_EXPANSION", "disabled")
+
+        page1 = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(20)]
+        page2 = [_make_vertex_result(f"https://comeet.com/jobs/b/XX.{i}/dev/id{i}") for i in range(20)]
+
+        with patch("google.cloud.discoveryengine_v1.SearchServiceClient") as MockClient:
+            MockClient.return_value.search.side_effect = [iter(page1), iter(page2)]
+            VertexAiSearchBackend().search("engineer", max_results=40)
+
+        offsets = [call.args[0].offset for call in MockClient.return_value.search.call_args_list]
+        assert offsets == [0, 20]  # contiguous — no gap
+
+    def test_offset_argument_seeds_the_starting_page(self, vertex_env, monkeypatch):
+        monkeypatch.setenv("VERTEX_AI_QUERY_EXPANSION", "disabled")
+
+        page = [_make_vertex_result(f"https://comeet.com/jobs/a/XX.{i}/dev/id{i}") for i in range(5)]
+
+        with patch("google.cloud.discoveryengine_v1.SearchServiceClient") as MockClient:
+            MockClient.return_value.search.side_effect = [iter(page)]
+            result = VertexAiSearchBackend().search("engineer", max_results=20, offset=40)
+
+        assert MockClient.return_value.search.call_args.args[0].offset == 40
+        assert len(result) == 5
 
     def test_query_expansion_included_by_default(self, vertex_env, monkeypatch):
         monkeypatch.delenv("VERTEX_AI_QUERY_EXPANSION", raising=False)

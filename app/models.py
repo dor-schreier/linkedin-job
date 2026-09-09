@@ -293,6 +293,7 @@ class ScrapeLog(Base):
     started_at = Column(DateTime, nullable=False)
     finished_at = Column(DateTime, nullable=True)
     config_id = Column(Integer, nullable=True)  # SearchConfig.id, None = all configs
+    search_keywords = Column(String(255), nullable=True)  # snapshot of config.keywords at scrape time
     jobs_found = Column(Integer, nullable=True)
     jobs_new = Column(Integer, nullable=True)
     status = Column(String(20), default="running", nullable=False)  # running, success, error

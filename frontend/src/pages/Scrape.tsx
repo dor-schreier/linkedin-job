@@ -4,7 +4,17 @@ import Card from '../components/ui/Card'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Input from '../components/ui/Input'
-import { useScrapeState, useScrapeRun, useScrapeStop, useSearchConfig, useSaveSearchConfig } from '../api/queries'
+import {
+  useScrapeState,
+  useScrapeRun,
+  useScrapeStop,
+  useSearchConfig,
+  useSaveSearchConfig,
+  useSearchConfigs,
+  useSetSearchConfigActive,
+  useDeleteSearchConfig,
+  type SearchConfigListItem,
+} from '../api/queries'
 import { useForm } from '../lib/forms'
 
 const ALL_SOURCES = ['linkedin', 'indeed', 'comeet'] as const
@@ -30,9 +40,11 @@ type ScrapeProgressData = {
 function ScrapeProgressPanel({ progress }: { progress: ScrapeProgressData }) {
   const { phase, fetch_sources, rows_total, rows_done, inserted, skipped, scored, score_failed } = progress
   const isProcessing = phase === 'processing'
-  const isDone = phase === 'done'
+  const isDone = phase === 'done' || phase === 'stopped'
   const pct = rows_total && rows_done != null ? Math.round((rows_done / rows_total) * 100) : 0
-  const phaseLabel = phase === 'fetching' || phase === 'fetching_done' ? 'Fetching'
+  const phaseLabel = phase === 'stopping' ? 'Stopping…'
+    : phase === 'stopped' ? 'Stopped'
+    : phase === 'fetching' || phase === 'fetching_done' ? 'Fetching'
     : isProcessing ? 'Processing'
     : isDone ? 'Done'
     : 'Running'
@@ -84,6 +96,88 @@ function ScrapeProgressPanel({ progress }: { progress: ScrapeProgressData }) {
         </p>
       )}
     </div>
+  )
+}
+
+function SavedSearches() {
+  const { data: configs, isLoading } = useSearchConfigs()
+  const setActive = useSetSearchConfigActive()
+  const del = useDeleteSearchConfig()
+
+  const items = (configs ?? []) as SearchConfigListItem[]
+  const activeCount = items.filter((c) => c.is_active).length
+
+  if (isLoading) {
+    return (
+      <Card title="Saved Searches">
+        <p className="text-sm text-on-surface-variant">Loading…</p>
+      </Card>
+    )
+  }
+
+  if (items.length === 0) {
+    return (
+      <Card title="Saved Searches">
+        <p className="text-sm text-on-surface-variant">No saved searches yet.</p>
+      </Card>
+    )
+  }
+
+  return (
+    <Card title="Saved Searches">
+      <p className="text-sm text-on-surface-variant mb-3">
+        Each scheduled run scrapes <strong>every active</strong> search below. Deactivate the ones you
+        don't want to run automatically. <span className="text-on-surface">{activeCount} active</span> of {items.length}.
+      </p>
+      <div className="divide-y divide-outline-variant/40">
+        {items.map((c) => (
+          <div key={c.id} className="flex items-center gap-3 py-2">
+            <div className="flex-1 min-w-0">
+              <p className={`text-sm truncate ${c.is_active ? 'text-on-surface' : 'text-on-surface-variant line-through'}`}>
+                {c.keywords || '(no keywords)'}
+              </p>
+              <p className="text-xs text-on-surface-variant truncate">
+                {[c.location, c.role_level, c.country].filter(Boolean).join(' · ') || '—'}
+              </p>
+              <div className="flex flex-wrap gap-1.5 mt-1">
+                <span className="px-1.5 py-0.5 rounded bg-surface-variant text-on-surface-variant text-[11px] font-mono">
+                  max age {c.max_age_hours != null ? `${c.max_age_hours}h` : '—'}
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-surface-variant text-on-surface-variant text-[11px] font-mono">
+                  results {c.results_wanted ?? '—'}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActive.mutate({ id: c.id, isActive: !c.is_active })}
+              disabled={setActive.isPending}
+              className={[
+                'px-3 py-1 rounded-full text-xs font-medium border transition-colors disabled:opacity-50',
+                c.is_active
+                  ? 'bg-primary text-on-primary border-primary'
+                  : 'bg-transparent text-on-surface-variant border-outline-variant hover:border-outline',
+              ].join(' ')}
+            >
+              {c.is_active ? 'Active' : 'Inactive'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (confirm(`Delete saved search "${c.keywords || c.id}"? This cannot be undone.`)) {
+                  del.mutate(c.id)
+                }
+              }}
+              disabled={del.isPending}
+              title="Delete"
+              className="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors disabled:opacity-50"
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>delete</span>
+            </button>
+          </div>
+        ))}
+      </div>
+    </Card>
   )
 }
 
@@ -251,6 +345,9 @@ export default function Scrape() {
             </div>
           </form>
         )}
+
+        {/* Saved searches */}
+        <SavedSearches />
 
         {/* Status */}
         <Card title="Scrape Status">

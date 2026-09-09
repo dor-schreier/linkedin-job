@@ -4,7 +4,7 @@ import Card from '../components/ui/Card'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Input from '../components/ui/Input'
-import { useScheduler, useSchedulerToggle, useSchedulerRunNow, useSchedulerConfig, useCleanupRunNow, useCleanupSources, useCleanupLimit, useCleanupSkipValidated } from '../api/queries'
+import { useScheduler, useSchedulerToggle, useSchedulerRunNow, useSchedulerConfig, useCleanupRunNow, useCleanupSources, useCleanupLimit, useCleanupSkipValidated, useCleanupStatus, useCleanupStop, useScrapeState, useScrapeStop, type CleanupState } from '../api/queries'
 
 export default function Scheduler() {
   const { data, isLoading } = useScheduler()
@@ -15,6 +15,18 @@ export default function Scheduler() {
   const cleanupSources = useCleanupSources()
   const cleanupLimit = useCleanupLimit()
   const cleanupSkipValidated = useCleanupSkipValidated()
+  const { data: cleanupState } = useCleanupStatus()
+  const cleanupStop = useCleanupStop()
+  const { data: scrapeState } = useScrapeState()
+  const scrapeStop = useScrapeStop()
+
+  // A scheduled scrape shares the scrape controller with the manual one, so it
+  // reports here and can be stopped from this page.
+  const scrapeRunning = Boolean((scrapeState as any)?.running)
+  const scrapeStopRequested = Boolean((scrapeState as any)?.stop_requested)
+  const cleanup = cleanupState as CleanupState | undefined
+  const cleanupRunning = Boolean(cleanup?.running)
+  const cleanupStopRequested = Boolean(cleanup?.stop_requested)
   const [intervalHours, setIntervalHours] = useState<string>('')
   const [limitInput, setLimitInput] = useState<string>('')
   const [skipHoursInput, setSkipHoursInput] = useState<string>('')
@@ -116,12 +128,27 @@ export default function Scheduler() {
               icon="play_circle"
               onClick={() => runNow.mutate()}
               loading={runNow.isPending}
+              disabled={scrapeRunning}
             >
               Run Now
             </Button>
-            {runNow.isSuccess && (
-              <span className="text-sm text-on-surface-variant">Started.</span>
+            {scrapeRunning && (
+              <Button
+                variant="secondary"
+                icon="stop_circle"
+                onClick={() => scrapeStop.mutate()}
+                disabled={scrapeStopRequested}
+              >
+                {scrapeStopRequested ? 'Stopping…' : 'Stop'}
+              </Button>
             )}
+            {scrapeRunning ? (
+              <span className="text-sm text-on-surface-variant">
+                Scrape running{(scrapeState as any)?.progress?.phase ? ` · ${(scrapeState as any).progress.phase}` : ''}
+              </span>
+            ) : runNow.isSuccess ? (
+              <span className="text-sm text-on-surface-variant">Started.</span>
+            ) : null}
           </div>
         </Card>
 
@@ -213,11 +240,22 @@ export default function Scheduler() {
               variant="secondary"
               icon="cleaning_services"
               onClick={() => cleanupRun.mutate()}
-              loading={cleanupRun.isPending}
+              loading={cleanupRun.isPending || cleanupRunning}
+              disabled={cleanupRunning}
             >
               Run Cleanup Now
             </Button>
-            {cleanupResult && (
+            {cleanupRunning && (
+              <Button
+                variant="secondary"
+                icon="stop_circle"
+                onClick={() => cleanupStop.mutate()}
+                disabled={cleanupStopRequested}
+              >
+                {cleanupStopRequested ? 'Stopping…' : 'Stop'}
+              </Button>
+            )}
+            {!cleanupRunning && cleanupResult && (
               <span className="text-sm text-on-surface-variant">
                 {cleanupResult.checked} checked · {cleanupResult.marked_inactive} marked inactive
               </span>
@@ -274,7 +312,11 @@ export default function Scheduler() {
                         <td className="py-2 text-right text-on-surface">{log.jobs_new ?? '—'}</td>
                         <td className="py-2 pl-4">
                           <Badge color={log.status === 'success' ? 'green' : log.status === 'error' ? 'red' : 'default'}>
-                            {log.status === 'success' ? 'OK' : log.status === 'error' ? 'Error' : 'Running'}
+                            {log.status === 'success' ? 'OK'
+                              : log.status === 'error' ? 'Error'
+                              : log.status === 'stopped' ? 'Stopped'
+                              : log.status === 'interrupted' ? 'Interrupted'
+                              : 'Running'}
                           </Badge>
                         </td>
                       </tr>

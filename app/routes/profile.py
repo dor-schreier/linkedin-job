@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_session
@@ -17,6 +18,8 @@ from app.schemas.profile import (
     ProfileResponse,
     ProfileSaveRequest,
     RecommendationsResponse,
+    SearchConfigListItem,
+    SearchConfigListResponse,
     SearchConfigPageResponse,
 )
 from app.services import llm_service as groq_service
@@ -193,3 +196,60 @@ def api_search_config(db: Session = Depends(get_session)):
         results_wanted=cfg.results_wanted or 50,
         min_salary=cfg.min_salary,
     ).model_dump(mode="json"))
+
+
+@router.get("/api/search-configs", response_model=SearchConfigListResponse, tags=["search-config"])
+def api_list_search_configs(db: Session = Depends(get_session)):
+    """List all saved searches (active and archived) so the user can choose which are active."""
+    repo = JobRepository(db)
+    configs = repo.list_search_configs(active_only=False)
+    items = [
+        SearchConfigListItem(
+            id=c.id,
+            keywords=c.keywords,
+            location=c.location,
+            role_level=c.role_level,
+            country=c.country,
+            max_age_hours=c.max_age_hours,
+            results_wanted=c.results_wanted,
+            is_active=bool(c.is_active),
+            created_at=c.created_at,
+        )
+        for c in configs
+    ]
+    return JSONResponse(SearchConfigListResponse(items=items).model_dump(mode="json"))
+
+
+class SearchConfigActiveBody(BaseModel):
+    is_active: bool
+
+
+@router.patch("/api/search-configs/{config_id}/active", response_model=SearchConfigListItem, tags=["search-config"])
+def api_set_search_config_active(
+    config_id: int, body: SearchConfigActiveBody, db: Session = Depends(get_session)
+):
+    """Activate or deactivate a single saved search. Inactive searches are skipped by the scheduler."""
+    repo = JobRepository(db)
+    cfg = repo.set_search_config_active(config_id, body.is_active)
+    if not cfg:
+        raise HTTPException(status_code=404, detail="Search config not found.")
+    return JSONResponse(SearchConfigListItem(
+        id=cfg.id,
+        keywords=cfg.keywords,
+        location=cfg.location,
+        role_level=cfg.role_level,
+        country=cfg.country,
+        max_age_hours=cfg.max_age_hours,
+        results_wanted=cfg.results_wanted,
+        is_active=bool(cfg.is_active),
+        created_at=cfg.created_at,
+    ).model_dump(mode="json"))
+
+
+@router.delete("/api/search-configs/{config_id}", status_code=204, tags=["search-config"])
+def api_delete_search_config(config_id: int, db: Session = Depends(get_session)):
+    """Permanently delete a saved search."""
+    repo = JobRepository(db)
+    if not repo.delete_search_config(config_id):
+        raise HTTPException(status_code=404, detail="Search config not found.")
+    return JSONResponse(content=None, status_code=204)

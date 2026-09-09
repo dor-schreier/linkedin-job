@@ -6,10 +6,11 @@ from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
+from app.services.cancellation import SCRAPE, sleep_or_stop
+
 logger = logging.getLogger(__name__)
 
 _scheduler: Optional[AsyncIOScheduler] = None
-_scrape_lock = threading.Lock()
 
 JOB_ID = "scheduled_scrape"
 CLEANUP_JOB_ID = "scheduled_cleanup"
@@ -24,11 +25,17 @@ def get_scheduler() -> AsyncIOScheduler:
 
 
 def _run_scheduled_scrape() -> None:
-    """Synchronous function called by APScheduler — runs all active SearchConfigs."""
-    if not _scrape_lock.acquire(blocking=False):
+    """Synchronous function called by APScheduler — runs all active SearchConfigs.
+
+    Shares the SCRAPE controller with the manual route, so /scrape/status reports
+    a scheduled run as running and /scrape/stop can halt it.
+    """
+    if not SCRAPE.try_start():
         logger.info("Scheduled scrape skipped — previous scrape still running")
         return
 
+    last_result: Optional[dict] = None
+    error: Optional[str] = None
     try:
         from app.database import SessionLocal
         from app.repository import JobRepository
@@ -45,13 +52,16 @@ def _run_scheduled_scrape() -> None:
         logger.info("Scheduled scrape starting: %d config(s)", len(configs))
 
         for i, config in enumerate(configs):
-            if i > 0:
-                import time
-                time.sleep(10)  # stagger configs to respect LinkedIn rate limits
+            # stagger configs to respect LinkedIn rate limits — but let Stop cut in
+            if i > 0 and not sleep_or_stop(10, SCRAPE.stop_event):
+                logger.info("Scheduled scrape stopped before config %d/%d", i + 1, len(configs))
+                break
+            if SCRAPE.is_stopped():
+                break
 
             with SessionLocal() as session:
                 repo = JobRepository(session)
-                log = repo.create_scrape_log(config_id=config.id, trigger="scheduled")
+                log = repo.create_scrape_log(config_id=config.id, trigger="scheduled", search_keywords=config.keywords)
                 log_id = log.id
 
             logger.info(
@@ -59,19 +69,26 @@ def _run_scheduled_scrape() -> None:
                 i + 1, len(configs), config.keywords, config.location,
             )
 
-            result = run_scrape(config=config)
+            result = run_scrape(
+                config=config,
+                stop_event=SCRAPE.stop_event,
+                progress_callback=SCRAPE.set_progress,
+            )
+            last_result = result
 
             with SessionLocal() as session:
                 repo = JobRepository(session)
                 if "error" in result:
-                    repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=result["error"])
-                    logger.error("Scheduled scrape config %d failed: %s", config.id, result["error"])
+                    error = result["error"]
+                    repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=error)
+                    logger.error("Scheduled scrape config %d failed: %s", config.id, error)
                 else:
                     _fs = result.get("fetch_sources") or {}
                     repo.finish_scrape_log(
                         log_id,
                         jobs_found=result.get("total_scraped", 0),
                         jobs_new=result.get("inserted", 0),
+                        stopped=bool(result.get("stopped")),
                         linkedin_count=_fs.get("linkedin"),
                         indeed_count=_fs.get("indeed"),
                         glassdoor_count=_fs.get("glassdoor"),
@@ -84,25 +101,29 @@ def _run_scheduled_scrape() -> None:
                         score_failed=result.get("score_failed"),
                     )
                     logger.info(
-                        "Scheduled scrape config %d done: found=%d new=%d",
+                        "Scheduled scrape config %d done: found=%d new=%d stopped=%s",
                         config.id,
                         result.get("total_scraped", 0),
                         result.get("inserted", 0),
+                        result.get("stopped", False),
                     )
 
+            if result.get("stopped"):
+                logger.info("Scheduled scrape stopped — skipping remaining configs")
+                break
+
     except Exception as e:
+        error = str(e)
         logger.error("Scheduled scrape error: %s", e, exc_info=True)
     finally:
-        _scrape_lock.release()
+        SCRAPE.finish(result=last_result if not error else None, error=error)
 
 
 def _run_scheduled_cleanup() -> None:
     """Called by APScheduler daily — runs the URL-check cleanup."""
-    from app.services.cleanup_service import _cleanup_lock, _run_cleanup_task
-    if not _cleanup_lock.acquire(blocking=False):
+    from app.services.cleanup_service import run_cleanup_now
+    if not run_cleanup_now():
         logger.info("Scheduled cleanup skipped — previous cleanup still running")
-        return
-    _run_cleanup_task()
 
 
 def _run_interview_reminders() -> None:
@@ -178,11 +199,9 @@ def is_running() -> bool:
 
 def run_now() -> bool:
     """Trigger an immediate scrape in a background thread. Returns False if already running."""
-    if not _scrape_lock.acquire(blocking=False):
+    if SCRAPE.is_running():
         return False
-    _scrape_lock.release()
-
-    import threading
-    t = threading.Thread(target=_run_scheduled_scrape, daemon=True)
-    t.start()
+    # _run_scheduled_scrape does the real try_start() claim — this only avoids
+    # spawning a thread that would immediately bail.
+    threading.Thread(target=_run_scheduled_scrape, daemon=True, name="scrape-scheduled").start()
     return True

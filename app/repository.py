@@ -43,6 +43,16 @@ class JobRepository:
     def get_job_by_hash(self, job_hash: str) -> Optional[Job]:
         return self.session.query(Job).filter(Job.job_hash == job_hash).first()
 
+    def get_job_hashes(self, source: Optional[str] = None) -> set[str]:
+        """Return every known job_hash, optionally narrowed to one source.
+
+        Used by the Comeet scraper to skip already-collected postings before fetching them.
+        """
+        query = self.session.query(Job.job_hash)
+        if source is not None:
+            query = query.filter(Job.source == source)
+        return {row[0] for row in query.all() if row[0]}
+
     def list_jobs(
         self,
         status: Optional[JobStatus] = None,
@@ -689,10 +699,26 @@ class JobRepository:
         return self.session.query(SearchConfig).filter(SearchConfig.is_active == True).order_by(SearchConfig.id.desc()).first()  # noqa: E712
 
     def list_search_configs(self, active_only: bool = True) -> list[SearchConfig]:
-        q = self.session.query(SearchConfig)
+        q = self.session.query(SearchConfig).order_by(SearchConfig.id.desc())
         if active_only:
             q = q.filter(SearchConfig.is_active == True)  # noqa: E712
         return q.all()
+
+    def set_search_config_active(self, config_id: int, is_active: bool) -> Optional[SearchConfig]:
+        config = self.session.get(SearchConfig, config_id)
+        if config:
+            config.is_active = is_active
+            self.session.commit()
+            self.session.refresh(config)
+        return config
+
+    def delete_search_config(self, config_id: int) -> bool:
+        config = self.session.get(SearchConfig, config_id)
+        if not config:
+            return False
+        self.session.delete(config)
+        self.session.commit()
+        return True
 
     # --- Watch Rules ---
 
@@ -886,8 +912,19 @@ class JobRepository:
 
     # --- ScrapeLog ---
 
-    def create_scrape_log(self, config_id: Optional[int] = None, trigger: Optional[str] = None) -> ScrapeLog:
-        log = ScrapeLog(started_at=datetime.now(timezone.utc), status="running", config_id=config_id, trigger=trigger)
+    def create_scrape_log(
+        self,
+        config_id: Optional[int] = None,
+        trigger: Optional[str] = None,
+        search_keywords: Optional[str] = None,
+    ) -> ScrapeLog:
+        log = ScrapeLog(
+            started_at=datetime.now(timezone.utc),
+            status="running",
+            config_id=config_id,
+            trigger=trigger,
+            search_keywords=search_keywords,
+        )
         self.session.add(log)
         self.session.commit()
         self.session.refresh(log)
@@ -899,6 +936,7 @@ class JobRepository:
         jobs_found: int,
         jobs_new: int,
         error: Optional[str] = None,
+        stopped: bool = False,
         linkedin_count: Optional[int] = None,
         indeed_count: Optional[int] = None,
         glassdoor_count: Optional[int] = None,
@@ -915,7 +953,12 @@ class JobRepository:
             log.finished_at = datetime.now(timezone.utc)
             log.jobs_found = jobs_found
             log.jobs_new = jobs_new
-            log.status = "error" if error else "success"
+            if error:
+                log.status = "error"
+            elif stopped:
+                log.status = "stopped"
+            else:
+                log.status = "success"
             log.error = error
             log.linkedin_count = linkedin_count
             log.indeed_count = indeed_count
@@ -928,6 +971,16 @@ class JobRepository:
             log.jobs_scored = jobs_scored
             log.score_failed = score_failed
             self.session.commit()
+
+    def mark_running_scrape_logs_interrupted(self) -> int:
+        """Close out logs left 'running' by a killed process. Returns how many."""
+        orphans = self.session.query(ScrapeLog).filter(ScrapeLog.status == "running").all()
+        for log in orphans:
+            log.status = "interrupted"
+            log.finished_at = datetime.now(timezone.utc)
+        if orphans:
+            self.session.commit()
+        return len(orphans)
 
     def list_scrape_logs(self, limit: int = 20) -> list[ScrapeLog]:
         return (

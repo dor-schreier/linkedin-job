@@ -2,7 +2,7 @@
 import threading
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException
+from fastapi import APIRouter, Depends, Form, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.database import get_session
 from app.repository import JobRepository
 from app.scraper import run_scrape
+from app.services.cancellation import CLEANUP, SCRAPE
 from app.schemas.scheduler import (
     CleanupLimitRequest,
     CleanupLimitResponse,
@@ -33,62 +34,55 @@ from app.schemas.scheduler import (
 
 router = APIRouter()
 
-_scrape_lock = threading.Lock()
-_scrape_stop_event = threading.Event()
-_scrape_status: dict = {"running": False, "last_result": None, "error": None, "stop_requested": False, "progress": None}
-
 
 def _run_scrape_task(config, sites=None) -> None:
+    """Body of a manual scrape. Caller must already hold SCRAPE via try_start()."""
     from app.database import SessionLocal
     from app.repository import JobRepository
 
-    def _progress_cb(state: dict) -> None:
-        _scrape_status["progress"] = state
+    with SessionLocal() as session:
+        repo = JobRepository(session)
+        log = repo.create_scrape_log(config_id=config.id, trigger="manual", search_keywords=config.keywords)
+        log_id = log.id
 
-    with _scrape_lock:
-        with SessionLocal() as session:
-            repo = JobRepository(session)
-            log = repo.create_scrape_log(config_id=config.id, trigger="manual")
-            log_id = log.id
-
-        try:
-            result = run_scrape(config=config, sites=sites, stop_event=_scrape_stop_event, progress_callback=_progress_cb)
-            if "error" in result:
-                _scrape_status["error"] = result["error"]
-                _scrape_status["last_result"] = None
-                with SessionLocal() as session:
-                    repo = JobRepository(session)
-                    repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=result["error"])
-            else:
-                _scrape_status["last_result"] = result
-                _fs = result.get("fetch_sources") or {}
-                with SessionLocal() as session:
-                    repo = JobRepository(session)
-                    repo.finish_scrape_log(
-                        log_id,
-                        jobs_found=result.get("total_scraped", 0),
-                        jobs_new=result.get("inserted", 0),
-                        linkedin_count=_fs.get("linkedin"),
-                        indeed_count=_fs.get("indeed"),
-                        glassdoor_count=_fs.get("glassdoor"),
-                        comeet_count=result.get("comeet_parsed"),
-                        filter_blocked=result.get("filter_blocked_companies"),
-                        filter_keywords=result.get("filter_exclude_keywords"),
-                        filter_salary=result.get("filter_min_salary"),
-                        filter_remote=result.get("remote_filtered"),
-                        jobs_scored=result.get("scored"),
-                        score_failed=result.get("score_failed"),
-                    )
-        except Exception as e:
-            _scrape_status["error"] = str(e)
+    try:
+        result = run_scrape(
+            config=config,
+            sites=sites,
+            stop_event=SCRAPE.stop_event,
+            progress_callback=SCRAPE.set_progress,
+        )
+        if "error" in result:
+            SCRAPE.finish(error=result["error"])
             with SessionLocal() as session:
                 repo = JobRepository(session)
-                repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=str(e))
-        finally:
-            _scrape_status["running"] = False
-            _scrape_status["stop_requested"] = False
-            _scrape_status["progress"] = None
-            _scrape_stop_event.clear()
+                repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=result["error"])
+        else:
+            _fs = result.get("fetch_sources") or {}
+            with SessionLocal() as session:
+                repo = JobRepository(session)
+                repo.finish_scrape_log(
+                    log_id,
+                    jobs_found=result.get("total_scraped", 0),
+                    jobs_new=result.get("inserted", 0),
+                    stopped=bool(result.get("stopped")),
+                    linkedin_count=_fs.get("linkedin"),
+                    indeed_count=_fs.get("indeed"),
+                    glassdoor_count=_fs.get("glassdoor"),
+                    comeet_count=result.get("comeet_parsed"),
+                    filter_blocked=result.get("filter_blocked_companies"),
+                    filter_keywords=result.get("filter_exclude_keywords"),
+                    filter_salary=result.get("filter_min_salary"),
+                    filter_remote=result.get("remote_filtered"),
+                    jobs_scored=result.get("scored"),
+                    score_failed=result.get("score_failed"),
+                )
+            SCRAPE.finish(result=result)
+    except Exception as e:
+        with SessionLocal() as session:
+            repo = JobRepository(session)
+            repo.finish_scrape_log(log_id, jobs_found=0, jobs_new=0, error=str(e))
+        SCRAPE.finish(error=str(e))
 
 
 @router.get("/scrape", response_model=ScrapePageResponse, tags=["scrape"])
@@ -113,7 +107,15 @@ def scrape_page(session: Session = Depends(get_session)):
             results_wanted=latest_config.results_wanted or 50,
             min_salary=latest_config.min_salary,
         )
-    lr = _scrape_status.get("last_result")
+    return JSONResponse(ScrapePageResponse(
+        latest_config=cfg_model,
+        status=_scrape_state(),
+    ).model_dump(mode="json"))
+
+
+def _scrape_state() -> ScrapeStateResponse:
+    status = SCRAPE.snapshot()
+    lr = status.get("last_result")
     last_result_model = None
     if lr:
         last_result_model = ScrapeLastResult(
@@ -121,18 +123,14 @@ def scrape_page(session: Session = Depends(get_session)):
             skipped=lr.get("skipped", 0),
             total_scraped=lr.get("total_scraped", 0),
         )
-    progress_data = _scrape_status.get("progress")
-    progress_model = ScrapeProgress(**progress_data) if progress_data else None
-    return JSONResponse(ScrapePageResponse(
-        latest_config=cfg_model,
-        status=ScrapeStateResponse(
-            running=bool(_scrape_status["running"]),
-            error=_scrape_status.get("error"),
-            last_result=last_result_model,
-            stop_requested=bool(_scrape_status.get("stop_requested")),
-            progress=progress_model,
-        ),
-    ).model_dump(mode="json"))
+    progress_data = status.get("progress")
+    return ScrapeStateResponse(
+        running=bool(status["running"]),
+        error=status.get("error"),
+        last_result=last_result_model,
+        stop_requested=bool(status.get("stop_requested")),
+        progress=ScrapeProgress(**progress_data) if progress_data else None,
+    )
 
 
 class ScrapeRunBody(BaseModel):
@@ -142,7 +140,6 @@ class ScrapeRunBody(BaseModel):
 
 @router.post("/scrape/run", response_model=TaskStartedResponse, tags=["scrape"])
 def scrape_run(
-    background_tasks: BackgroundTasks,
     body: Optional[ScrapeRunBody] = None,
     session: Session = Depends(get_session),
 ):
@@ -163,35 +160,33 @@ def scrape_run(
 
     session.expunge(config)
 
-    if _scrape_status.get("running"):
+    # One controller guards manual and scheduled scrapes alike, so this 409s
+    # while a scheduled run is in flight too.
+    if not SCRAPE.try_start():
         return JSONResponse(
             TaskStartedResponse(started=False, message="A scrape is already running.").model_dump(),
             status_code=409,
         )
 
-    _scrape_status["running"] = True
-    _scrape_status["error"] = None
-    _scrape_status["stop_requested"] = False
-    _scrape_status["progress"] = None
-    _scrape_stop_event.clear()
-    background_tasks.add_task(_run_scrape_task, config, body.sites)
+    # A daemon thread rather than BackgroundTasks: anyio's threadpool workers are
+    # non-daemon and uvicorn joins them at shutdown, so a BackgroundTask scrape
+    # blocks Ctrl-C until it finishes.
+    threading.Thread(
+        target=_run_scrape_task, args=(config, body.sites), daemon=True, name="scrape-manual"
+    ).start()
     return JSONResponse(TaskStartedResponse(started=True, message="Scrape started.").model_dump())
 
 
 @router.post("/scrape/stop", response_model=TaskStartedResponse, tags=["scrape"])
 def scrape_stop():
-    if not _scrape_status.get("running"):
+    if not SCRAPE.is_running():
         return JSONResponse(
             TaskStartedResponse(started=False, message="No scrape is running.").model_dump(),
             status_code=409,
         )
-    _scrape_stop_event.set()
-    _scrape_status["stop_requested"] = True
+    SCRAPE.request_stop()
     return JSONResponse(
-        TaskStartedResponse(
-            started=True,
-            message="Stop requested — scrape will halt after the current job finishes.",
-        ).model_dump()
+        TaskStartedResponse(started=True, message="Stop requested — halting the scrape.").model_dump()
     )
 
 
@@ -235,23 +230,7 @@ def scrape_save_config(body: SaveConfigBody, session: Session = Depends(get_sess
 
 @router.get("/scrape/status", response_model=ScrapeStateResponse, tags=["scrape"])
 def scrape_status():
-    lr = _scrape_status.get("last_result")
-    last_result_model = None
-    if lr:
-        last_result_model = ScrapeLastResult(
-            inserted=lr.get("inserted", 0),
-            skipped=lr.get("skipped", 0),
-            total_scraped=lr.get("total_scraped", 0),
-        )
-    progress_data = _scrape_status.get("progress")
-    progress_model = ScrapeProgress(**progress_data) if progress_data else None
-    return JSONResponse(ScrapeStateResponse(
-        running=bool(_scrape_status["running"]),
-        error=_scrape_status.get("error"),
-        last_result=last_result_model,
-        stop_requested=bool(_scrape_status.get("stop_requested")),
-        progress=progress_model,
-    ).model_dump(mode="json"))
+    return JSONResponse(_scrape_state().model_dump(mode="json"))
 
 
 # ── Scheduler endpoints ──────────────────────────────────────────────────────
@@ -275,6 +254,7 @@ def scheduler_page(session: Session = Depends(get_session)):
             status=log.status,
             error=log.error,
             trigger=log.trigger,
+            search_keywords=log.search_keywords,
             linkedin_count=log.linkedin_count,
             indeed_count=log.indeed_count,
             glassdoor_count=log.glassdoor_count,
@@ -329,6 +309,7 @@ def scrape_history(page: int = 1, page_size: int = 25, session: Session = Depend
             status=log.status,
             error=log.error,
             trigger=log.trigger,
+            search_keywords=log.search_keywords,
             linkedin_count=log.linkedin_count,
             indeed_count=log.indeed_count,
             glassdoor_count=log.glassdoor_count,
@@ -383,6 +364,19 @@ def cleanup_run_now():
     return JSONResponse(TaskStartedResponse(started=started, message=msg).model_dump())
 
 
+@router.post("/cleanup/stop", response_model=TaskStartedResponse, tags=["scheduler"])
+def cleanup_stop():
+    if not CLEANUP.is_running():
+        return JSONResponse(
+            TaskStartedResponse(started=False, message="No cleanup is running.").model_dump(),
+            status_code=409,
+        )
+    CLEANUP.request_stop()
+    return JSONResponse(
+        TaskStartedResponse(started=True, message="Stop requested — halting the cleanup.").model_dump()
+    )
+
+
 @router.post("/cleanup/sources", response_model=CleanupSourcesResponse, tags=["scheduler"])
 def cleanup_set_sources(body: CleanupSourcesRequest, session: Session = Depends(get_session)):
     """Persist which job sources the cleanup run (manual and scheduled) should check."""
@@ -426,6 +420,7 @@ def cleanup_status_poll():
         )
     return JSONResponse(CleanupStateResponse(
         running=bool(status["running"]),
+        stop_requested=bool(status.get("stop_requested")),
         last_run_at=status.get("last_run_at"),
         last_result=cleanup_result_model,
     ).model_dump(mode="json"))

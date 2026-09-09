@@ -6,14 +6,9 @@ import threading
 import time
 from datetime import datetime, timezone
 
-logger = logging.getLogger(__name__)
+from app.services.cancellation import CLEANUP, sleep_or_stop
 
-_cleanup_lock = threading.Lock()
-_cleanup_status: dict = {
-    "running": False,
-    "last_run_at": None,
-    "last_result": None,
-}
+logger = logging.getLogger(__name__)
 
 _INACTIVE_PHRASES = [
     "no longer accepting applications",
@@ -79,7 +74,8 @@ class _PlaywrightChecker:
     # Hosts that need gentle pacing to stay under the rate limit.
     _RATE_LIMITED_HOSTS = ("indeed", "glassdoor")
 
-    def __init__(self):
+    def __init__(self, stop_event=None):
+        self._stop_event = stop_event
         self._pw = None
         self._browser = None
         self._context = None
@@ -149,8 +145,11 @@ class _PlaywrightChecker:
             }])
         self._page = self._context.new_page()
 
+    def _stopped(self) -> bool:
+        return self._stop_event is not None and self._stop_event.is_set()
+
     def check(self, apply_url: str) -> str:
-        if not apply_url:
+        if not apply_url or self._stopped():
             return "unknown"
         is_linkedin = "linkedin.com" in apply_url
         if is_linkedin:
@@ -163,15 +162,19 @@ class _PlaywrightChecker:
                 self._reqs_since_rotate = 0
             if self._proactive_delay > 0:
                 # Small jitter to avoid a perfectly regular request cadence.
-                time.sleep(self._proactive_delay + random.uniform(0, 1.5))
+                if not sleep_or_stop(self._proactive_delay + random.uniform(0, 1.5), self._stop_event):
+                    return "unknown"
             self._reqs_since_rotate += 1
         elif is_linkedin and self._linkedin_delay > 0:
             # Pace the authenticated LinkedIn session with delay + jitter (no
             # context rotation — keep the li_at session stable) so the request
             # cadence doesn't look machine-like and risk the account.
-            time.sleep(self._linkedin_delay + random.uniform(0, 1.5))
+            if not sleep_or_stop(self._linkedin_delay + random.uniform(0, 1.5), self._stop_event):
+                return "unknown"
 
         for attempt in range(self._MAX_ATTEMPTS):
+            if self._stopped():
+                return "unknown"
             try:
                 resp = self._page.goto(apply_url, wait_until="domcontentloaded", timeout=30000)
                 status = resp.status if resp else None
@@ -185,7 +188,8 @@ class _PlaywrightChecker:
                             "Rate-limited (HTTP %s) for %s — backing off %ds and retrying (attempt %d/%d)",
                             status, apply_url, wait, attempt + 1, self._MAX_ATTEMPTS,
                         )
-                        time.sleep(wait)
+                        if not sleep_or_stop(wait, self._stop_event):
+                            return "unknown"
                         self._open_context()
                         continue
                     logger.warning("Still rate-limited (HTTP %s) after %d attempts: %s",
@@ -247,8 +251,12 @@ def check_job_active(apply_url: str) -> str:
         return "unknown"
 
 
-def run_cleanup() -> dict:
-    """Check all active jobs; mark inactive ones. Returns {checked, marked_inactive, errors, duration_ms}."""
+def run_cleanup(stop_event=None) -> dict:
+    """Check all active jobs; mark inactive ones.
+
+    Returns {checked, marked_inactive, errors, duration_ms, stopped}. When
+    `stop_event` fires the run returns the partial summary with stopped=True.
+    """
     from app.database import SessionLocal
     from app.repository import JobRepository
 
@@ -256,6 +264,7 @@ def run_cleanup() -> dict:
     checked = 0
     marked_inactive = 0
     errors = 0
+    stopped = False
 
     with SessionLocal() as session:
         repo = JobRepository(session)
@@ -279,7 +288,7 @@ def run_cleanup() -> dict:
     # better than raw httpx); fall back to httpx if it can't be started.
     checker: _PlaywrightChecker | None = None
     try:
-        checker = _PlaywrightChecker()
+        checker = _PlaywrightChecker(stop_event=stop_event)
         checker.start()
         logger.info("Cleanup using Playwright backend")
     except Exception as exc:
@@ -288,6 +297,11 @@ def run_cleanup() -> dict:
 
     try:
         for i, job in enumerate(jobs):
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                logger.info("Cleanup stop requested — halting after %d checked", checked)
+                break
+
             if i > 0 and i % 20 == 0:
                 logger.info("Cleanup progress: %d/%d checked", i, len(jobs))
 
@@ -311,9 +325,12 @@ def run_cleanup() -> dict:
                     # Confirmed active — definitive verdict, stamp validation.
                     repo.update_job_checked_at(job.id, checked_at=now, validated=True)
 
-            if i < len(jobs) - 1:
-                time.sleep(1.0)
+            if i < len(jobs) - 1 and not sleep_or_stop(1.0, stop_event):
+                stopped = True
+                logger.info("Cleanup stop requested — halting after %d checked", checked)
+                break
     finally:
+        # Always close the browser, even when abandoned mid-run.
         if checker is not None:
             checker.stop()
 
@@ -323,36 +340,31 @@ def run_cleanup() -> dict:
         "marked_inactive": marked_inactive,
         "errors": errors,
         "duration_ms": duration_ms,
+        "stopped": stopped,
         # Surfaced in the UI so the user knows to refresh LINKEDIN_SESSION_COOKIE.
         "linkedin_auth_invalid": checker.linkedin_auth_invalid() if checker else False,
     }
-    logger.info("Cleanup done: %s", summary)
+    logger.info("Cleanup %s: %s", "stopped" if stopped else "done", summary)
     return summary
 
 
 def _run_cleanup_task() -> None:
-    """Internal: acquire lock, run cleanup, update status, release lock."""
+    """Body of a cleanup run. Caller must already hold CLEANUP via try_start()."""
     try:
-        _cleanup_status["running"] = True
-        result = run_cleanup()
-        _cleanup_status["last_result"] = result
-        _cleanup_status["last_run_at"] = datetime.now(timezone.utc)
+        result = run_cleanup(stop_event=CLEANUP.stop_event)
+        CLEANUP.finish(result=result)
     except Exception as exc:
         logger.error("Cleanup error: %s", exc, exc_info=True)
-        _cleanup_status["last_result"] = None
-    finally:
-        _cleanup_status["running"] = False
-        _cleanup_lock.release()
+        CLEANUP.finish(error=str(exc))
 
 
 def run_cleanup_now() -> bool:
     """Trigger cleanup in a background thread. Returns False if already running."""
-    if not _cleanup_lock.acquire(blocking=False):
+    if not CLEANUP.try_start():
         return False
-    t = threading.Thread(target=_run_cleanup_task, daemon=True)
-    t.start()
+    threading.Thread(target=_run_cleanup_task, daemon=True, name="cleanup").start()
     return True
 
 
 def get_cleanup_status() -> dict:
-    return dict(_cleanup_status)
+    return CLEANUP.snapshot()

@@ -337,6 +337,14 @@ def _get_vertex_client() -> Any:
     return _vertex_client
 
 
+def _llm_timeout() -> float:
+    """Per-request timeout. Bounds how long a Stop can be blocked by a hung provider."""
+    try:
+        return float(os.environ.get("LLM_TIMEOUT_SECONDS", "60"))
+    except ValueError:
+        return 60.0
+
+
 def _get_client() -> OpenAI:
     """Return an OpenAI-compatible client. Only valid for Groq/Ollama providers."""
     provider = os.environ.get("LLM_PROVIDER", "groq").lower()
@@ -344,12 +352,16 @@ def _get_client() -> OpenAI:
         return OpenAI(
             base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
             api_key="ollama",  # Ollama ignores this but OpenAI SDK requires a value
+            timeout=_llm_timeout(),
+            max_retries=1,
         )
     if provider == "vertexai":
         raise RuntimeError("_get_client() is not valid for vertexai; use _chat_complete()")
     return OpenAI(
         base_url="https://api.groq.com/openai/v1",
         api_key=os.environ.get("GROQ_API_KEY"),
+        timeout=_llm_timeout(),
+        max_retries=1,
     )
 
 

@@ -11,6 +11,7 @@ interface ScrapeLog {
   status: string
   error: string | null
   trigger: string | null
+  search_keywords: string | null
   linkedin_count: number | null
   indeed_count: number | null
   glassdoor_count: number | null
@@ -74,6 +75,16 @@ function StatusBadge({ status }: { status: string }) {
       </span>
     )
   }
+  if (status === 'stopped' || status === 'interrupted') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-outline/15 text-on-surface-variant">
+        <span className="material-symbols-outlined" style={{ fontSize: 12 }}>
+          {status === 'stopped' ? 'stop_circle' : 'power_off'}
+        </span>
+        {status === 'stopped' ? 'Stopped' : 'Interrupted'}
+      </span>
+    )
+  }
   return (
     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-yellow-500/15 text-yellow-700 dark:text-yellow-400">
       <span className="material-symbols-outlined" style={{ fontSize: 12 }}>hourglass_top</span>
@@ -95,7 +106,7 @@ function SourceCounts({ log }: { log: ScrapeLog }) {
 function ExpandedRow({ log }: { log: ScrapeLog }) {
   return (
     <tr className="bg-surface-container-low/50">
-      <td colSpan={9} className="px-6 py-3">
+      <td colSpan={10} className="px-6 py-3">
         <div className="flex flex-wrap gap-6 text-sm text-on-surface-variant">
           <div>
             <span className="font-semibold text-on-surface">Filter breakdown</span>
@@ -188,6 +199,7 @@ export default function History() {
               <thead className="bg-surface-container text-on-surface-variant text-xs uppercase tracking-wide">
                 <tr>
                   <th className="px-4 py-3 text-left">Started</th>
+                  <th className="px-4 py-3 text-left">Search</th>
                   <th className="px-4 py-3 text-left">Trigger</th>
                   <th className="px-4 py-3 text-left">Duration</th>
                   <th className="px-4 py-3 text-left">Sources</th>
@@ -216,6 +228,11 @@ export default function History() {
                       >
                         <td className="px-4 py-3 whitespace-nowrap text-on-surface-variant font-mono text-xs">
                           {new Date(log.started_at).toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 max-w-[16rem] truncate" title={log.search_keywords ?? undefined}>
+                          {log.search_keywords
+                            ? <span className="text-on-surface">{log.search_keywords}</span>
+                            : <span className="text-on-surface-variant">—</span>}
                         </td>
                         <td className="px-4 py-3">
                           <TriggerBadge trigger={log.trigger} />

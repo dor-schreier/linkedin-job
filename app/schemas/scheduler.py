@@ -16,6 +16,7 @@ class ScrapeLogResponse(BaseModel):
     status: str
     error: Optional[str] = None
     trigger: Optional[str] = None
+    search_keywords: Optional[str] = None
     linkedin_count: Optional[int] = None
     indeed_count: Optional[int] = None
     glassdoor_count: Optional[int] = None
@@ -77,6 +78,7 @@ class ScrapeStateResponse(BaseModel):
 
 class CleanupStateResponse(BaseModel):
     running: bool
+    stop_requested: bool = False
     last_run_at: Optional[datetime] = None
     last_result: Optional[CleanupResult] = None
 
