@@ -16,6 +16,7 @@ pytest tests/test_scraper.py::test_fn # single test
 # Setup
 python -m venv .venv && source .venv/Scripts/activate
 pip install -r requirements.txt
+pip install --no-deps "python-jobspy>=1.1.79"   # --no-deps: its numpy==1.26.3 pin breaks on Py3.13 (see requirements.txt)
 playwright install
 cp .env.example .env                  # then fill in API keys
 

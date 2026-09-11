@@ -9,7 +9,14 @@ apscheduler==3.11.2
 pandas>=2.2
 python-multipart>=0.0.9
 playwright>=1.40
-python-jobspy>=1.1.79
+# python-jobspy pins numpy==1.26.3, which has no Python 3.13 wheel; pip builds it
+# locally and Windows Smart App Control blocks the unsigned DLLs. Install jobspy
+# separately with: pip install --no-deps "python-jobspy>=1.1.79"
+numpy==2.2.6
+markdownify>=0.13.1,<0.14.0
+regex>=2024.4.28,<2025.0.0
+tls-client>=1.0.1,<2.0.0
+pydantic>=2.3.0,<3.0.0
 ddgs>=9.0
 googlesearch-python>=1.2.3
 beautifulsoup4>=4.12
