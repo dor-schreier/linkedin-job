@@ -414,6 +414,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/jobs/{job_id}/irrelevant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Job Irrelevant */
+        post: operations["set_job_irrelevant_api_jobs__job_id__irrelevant_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/jobs/{job_id}": {
         parameters: {
             query?: never;
@@ -1498,6 +1515,11 @@ export interface components {
             /** Notes */
             notes?: string | null;
         };
+        /** IrrelevantRequest */
+        IrrelevantRequest: {
+            /** Is Irrelevant */
+            is_irrelevant: boolean;
+        };
         /** JobDetailResponse */
         JobDetailResponse: {
             /** Id */
@@ -1532,6 +1554,11 @@ export interface components {
             is_active: boolean;
             /** Is Rejected */
             is_rejected: boolean;
+            /**
+             * Is Irrelevant
+             * @default false
+             */
+            is_irrelevant: boolean;
             /** Applied At */
             applied_at?: string | null;
             /**
@@ -1650,6 +1677,11 @@ export interface components {
             is_active: boolean;
             /** Is Rejected */
             is_rejected: boolean;
+            /**
+             * Is Irrelevant
+             * @default false
+             */
+            is_irrelevant: boolean;
             /** Applied At */
             applied_at?: string | null;
             /**
@@ -3275,6 +3307,7 @@ export interface operations {
                 source?: string | null;
                 show_inactive?: string | null;
                 include_rejected?: string | null;
+                include_irrelevant?: string | null;
                 q?: string | null;
                 title_include?: string | null;
                 title_exclude?: string | null;
@@ -3426,6 +3459,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["TargetRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_job_irrelevant_api_jobs__job_id__irrelevant_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IrrelevantRequest"];
             };
         };
         responses: {

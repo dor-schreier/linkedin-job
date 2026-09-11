@@ -7,7 +7,8 @@ import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Markdown from '../components/ui/Markdown'
 import InterviewModal, { type InterviewData, type InterviewModalState } from '../components/InterviewModal'
-import { useJobInterviews, useToggleJobTarget } from '../api/queries'
+import { useJobInterviews, useToggleJobTarget, useMarkIrrelevant } from '../api/queries'
+import { useToast } from '../components/ui/Toast'
 import client from '../api/client'
 
 function useJob(id: number) {
@@ -211,6 +212,8 @@ export default function JobDetail() {
   const generateTailored = useGenerateTailoredCv(jobId)
   const generateCoverLetter = useGenerateCoverLetter(jobId)
   const toggleTarget = useToggleJobTarget()
+  const markIrrelevant = useMarkIrrelevant()
+  const toast = useToast()
   const [coverLetter, setCoverLetter] = useState<string | null>(null)
   const [coverLetterCopied, setCoverLetterCopied] = useState(false)
   const [activeTab, setActiveTab] = useState<'overview' | 'intelligence' | 'score' | 'description'>('overview')
@@ -287,6 +290,34 @@ export default function JobDetail() {
               >
                 <span className="material-symbols-outlined" style={{ fontSize: 16, fontVariationSettings: `'FILL' ${job.is_target ? 1 : 0}` }}>my_location</span>
                 {job.is_target ? 'Target Role' : 'Mark as Target'}
+              </button>
+              <button
+                onClick={() => {
+                  const next = !job.is_irrelevant
+                  markIrrelevant.mutate(
+                    { jobId, isIrrelevant: next },
+                    {
+                      onSuccess: () => {
+                        if (next) {
+                          toast('Marked irrelevant', 'info', {
+                            label: 'Undo',
+                            onClick: () => markIrrelevant.mutate({ jobId, isIrrelevant: false }),
+                          })
+                        }
+                      },
+                    },
+                  )
+                }}
+                disabled={markIrrelevant.isPending}
+                className={`w-full flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-colors ${
+                  job.is_irrelevant
+                    ? 'bg-error text-on-error'
+                    : 'bg-surface-container text-on-surface-variant hover:bg-error/15 hover:text-error'
+                }`}
+                title={job.is_irrelevant ? 'Unmark as irrelevant' : 'Mark as not relevant'}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{job.is_irrelevant ? 'undo' : 'block'}</span>
+                {job.is_irrelevant ? 'Unmark Irrelevant' : 'Not Relevant'}
               </button>
               {job.apply_url && (
                 <a

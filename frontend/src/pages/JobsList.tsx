@@ -6,7 +6,8 @@ import Layout from '../components/Layout'
 import Badge from '../components/ui/Badge'
 import Button from '../components/ui/Button'
 import client from '../api/client'
-import { useToggleJobTarget } from '../api/queries'
+import { useToggleJobTarget, useMarkIrrelevant } from '../api/queries'
+import { useToast } from '../components/ui/Toast'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -27,6 +28,7 @@ interface Job {
   user_rating?: number
   is_active: boolean
   is_rejected: boolean
+  is_irrelevant: boolean
   scraped_at: string
   sector?: string
   subsector?: string
@@ -62,6 +64,7 @@ interface Filters {
   hide_rated: boolean
   show_inactive: boolean
   include_rejected: boolean
+  include_irrelevant: boolean
   q: string
   title_include: string[]
   title_exclude: string[]
@@ -82,6 +85,7 @@ const DEFAULT_FILTERS: Filters = {
   hide_rated: false,
   show_inactive: false,
   include_rejected: false,
+  include_irrelevant: false,
   q: '',
   title_include: [],
   title_exclude: [],
@@ -105,6 +109,7 @@ function useJobs(filters: Filters, page: number) {
   if (filters.hide_rated) params.set('hide_rated', '1')
   if (filters.show_inactive) params.set('show_inactive', '1')
   if (filters.include_rejected) params.set('include_rejected', '1')
+  if (filters.include_irrelevant) params.set('include_irrelevant', '1')
   if (filters.q) params.set('q', filters.q)
   if (filters.title_include.length) params.set('title_include', filters.title_include.join(','))
   if (filters.title_exclude.length) params.set('title_exclude', filters.title_exclude.join(','))
@@ -512,7 +517,25 @@ export default function JobsList() {
   const updateStatus = useUpdateStatus()
   const rateJob = useRateJob()
   const toggleTarget = useToggleJobTarget()
+  const markIrrelevant = useMarkIrrelevant()
+  const toast = useToast()
   const filterOptions = useFilterOptions()
+
+  function markRowIrrelevant(job: Job, value: boolean) {
+    markIrrelevant.mutate(
+      { jobId: job.id, isIrrelevant: value },
+      {
+        onSuccess: () => {
+          if (value) {
+            toast('Marked irrelevant', 'info', {
+              label: 'Undo',
+              onClick: () => markIrrelevant.mutate({ jobId: job.id, isIrrelevant: false }),
+            })
+          }
+        },
+      },
+    )
+  }
 
   useEffect(() => {
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify(filters))
@@ -722,6 +745,7 @@ export default function JobsList() {
               ['hide_rated', 'Hide Rated'],
               ['show_inactive', 'Show Inactive'],
               ['include_rejected', 'Include Rejected'],
+              ['include_irrelevant', 'Show Irrelevant'],
             ] as const).map(([key, label]) => (
               <button
                 key={key}
@@ -818,7 +842,7 @@ export default function JobsList() {
                   key={job.id}
                   className={`grid grid-cols-[auto_1fr_auto_auto_auto_auto] gap-4 px-4 py-3 items-start cursor-pointer transition-colors ${
                     selectedIds.has(job.id) ? 'bg-primary-container/30' : 'hover:bg-surface-container'
-                  } ${job.is_rejected ? 'opacity-50' : ''}`}
+                  } ${job.is_rejected ? 'opacity-50' : ''} ${job.is_irrelevant ? 'opacity-40' : ''}`}
                   onClick={() => navigate(`/jobs/${job.id}`)}
                 >
                   {/* Checkbox */}
@@ -840,6 +864,13 @@ export default function JobsList() {
                         title={job.is_target ? 'Unmark target' : 'Mark as target'}
                       >
                         <span className="material-symbols-outlined" style={{ fontSize: 14, fontVariationSettings: `'FILL' ${job.is_target ? 1 : 0}` }}>my_location</span>
+                      </button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); markRowIrrelevant(job, !job.is_irrelevant) }}
+                        className="shrink-0 text-outline hover:text-error transition-colors"
+                        title={job.is_irrelevant ? 'Unmark irrelevant' : 'Not relevant'}
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: 14 }}>{job.is_irrelevant ? 'undo' : 'block'}</span>
                       </button>
                       <p className="text-sm font-semibold text-on-surface truncate">{job.title}</p>
                     </div>

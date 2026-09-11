@@ -68,6 +68,7 @@ class JobRepository:
         hide_rated: bool = False,
         show_inactive: bool = False,
         include_rejected: bool = False,
+        include_irrelevant: bool = False,
         search_text: Optional[str] = None,
         title_include: Optional[list[str]] = None,
         title_exclude: Optional[list[str]] = None,
@@ -83,6 +84,8 @@ class JobRepository:
             q = q.filter(Job.is_active == True)  # noqa: E712
         if not include_rejected:
             q = q.filter(Job.is_rejected == False)  # noqa: E712
+        if not include_irrelevant:
+            q = q.filter(Job.is_irrelevant == False)  # noqa: E712
         if rated_only:
             q = q.filter(Job.user_rating.isnot(None))
         elif status:
@@ -163,6 +166,7 @@ class JobRepository:
         hide_rated: bool = False,
         show_inactive: bool = False,
         include_rejected: bool = False,
+        include_irrelevant: bool = False,
         search_text: Optional[str] = None,
         title_include: Optional[list[str]] = None,
         title_exclude: Optional[list[str]] = None,
@@ -175,6 +179,8 @@ class JobRepository:
             q = q.filter(Job.is_active == True)  # noqa: E712
         if not include_rejected:
             q = q.filter(Job.is_rejected == False)  # noqa: E712
+        if not include_irrelevant:
+            q = q.filter(Job.is_irrelevant == False)  # noqa: E712
         if rated_only:
             q = q.filter(Job.user_rating.isnot(None))
         elif status:
@@ -224,28 +230,28 @@ class JobRepository:
     def count_active_jobs(self) -> int:
         return (
             self.session.query(Job)
-            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.status != JobStatus.REJECTED)
+            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.is_irrelevant.is_(False), Job.status != JobStatus.REJECTED)
             .count()
         )
 
     def count_high_match_jobs(self, min_score: int = 90) -> int:
         return (
             self.session.query(Job)
-            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.status != JobStatus.REJECTED, Job.fit_score >= min_score)
+            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.is_irrelevant.is_(False), Job.status != JobStatus.REJECTED, Job.fit_score >= min_score)
             .count()
         )
 
     def count_unscored_jobs(self) -> int:
         return (
             self.session.query(Job)
-            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.status != JobStatus.REJECTED, Job.fit_score.is_(None))
+            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.is_irrelevant.is_(False), Job.status != JobStatus.REJECTED, Job.fit_score.is_(None))
             .count()
         )
 
     def count_new_since(self, since: datetime) -> int:
         return (
             self.session.query(Job)
-            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.status != JobStatus.REJECTED, Job.scraped_at > since)
+            .filter(Job.is_active.is_(True), Job.is_rejected.is_(False), Job.is_irrelevant.is_(False), Job.status != JobStatus.REJECTED, Job.scraped_at > since)
             .count()
         )
 
@@ -424,7 +430,7 @@ class JobRepository:
         from datetime import datetime, timedelta, timezone
         query = (
             self.session.query(Job)
-            .filter(Job.is_active == True, Job.apply_url.isnot(None))  # noqa: E712
+            .filter(Job.is_active == True, Job.apply_url.isnot(None), Job.is_irrelevant.is_(False))  # noqa: E712
         )
         if sources is not None:
             query = query.filter(Job.source.in_(sources))
@@ -1291,6 +1297,16 @@ class JobRepository:
         job = self.session.get(Job, job_id)
         if job:
             job.is_target = value
+            self.session.commit()
+            self.session.refresh(job)
+        return job
+
+    def set_job_irrelevant(self, job_id: int, value: bool) -> Optional[Job]:
+        from datetime import datetime
+        job = self.session.get(Job, job_id)
+        if job:
+            job.is_irrelevant = value
+            job.marked_irrelevant_at = datetime.utcnow() if value else None
             self.session.commit()
             self.session.refresh(job)
         return job

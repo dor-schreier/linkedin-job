@@ -90,6 +90,7 @@ def _job_to_response_dict(job) -> dict:
         "user_rating": job.user_rating,
         "is_active": job.is_active,
         "is_rejected": job.is_rejected,
+        "is_irrelevant": bool(job.is_irrelevant),
         "applied_at": job.applied_at.isoformat() if job.applied_at else None,
         "scraped_at": job.scraped_at.isoformat() if job.scraped_at else None,
         "sector": (_nonempty(job.company_info.sector) if job.company_info else None),
@@ -119,6 +120,7 @@ def jobs_list(
     source: Optional[str] = None,
     show_inactive: Optional[str] = None,
     include_rejected: Optional[str] = None,
+    include_irrelevant: Optional[str] = None,
     q: Optional[str] = None,
     title_include: Optional[str] = None,
     title_exclude: Optional[str] = None,
@@ -162,6 +164,7 @@ def jobs_list(
     hide_rated_bool = hide_rated == "1"
     show_inactive_bool = show_inactive == "1"
     include_rejected_bool = include_rejected == "1"
+    include_irrelevant_bool = include_irrelevant == "1"
     valid_only_bool = valid_only == "1"
     sort_val = sort if sort in ("freshest", "fit_desc", "fit_asc", "rating_desc", "date_posted_asc", "scraped_desc", "scraped_asc", "similarity_desc") else None
 
@@ -201,6 +204,7 @@ def jobs_list(
         hide_rated=hide_rated_bool,
         show_inactive=show_inactive_bool,
         include_rejected=include_rejected_bool,
+        include_irrelevant=include_irrelevant_bool,
         search_text=q or None,
         title_include=title_include_list,
         title_exclude=title_exclude_list,
@@ -224,6 +228,7 @@ def jobs_list(
         hide_rated=hide_rated_bool,
         show_inactive=show_inactive_bool,
         include_rejected=include_rejected_bool,
+        include_irrelevant=include_irrelevant_bool,
         search_text=q or None,
         title_include=title_include_list,
         title_exclude=title_exclude_list,
@@ -469,6 +474,21 @@ def set_job_target(job_id: int, body: TargetRequest, db: Session = Depends(get_s
         raise HTTPException(status_code=422, detail="Invalid job_id")
     repo = JobRepository(db)
     job = repo.set_job_target(job_id, body.is_target)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JSONResponse(_job_to_response_dict(job))
+
+
+class IrrelevantRequest(BaseModel):
+    is_irrelevant: bool
+
+
+@router.post("/jobs/{job_id}/irrelevant", tags=["jobs"])
+def set_job_irrelevant(job_id: int, body: IrrelevantRequest, db: Session = Depends(get_session)):
+    if job_id <= 0:
+        raise HTTPException(status_code=422, detail="Invalid job_id")
+    repo = JobRepository(db)
+    job = repo.set_job_irrelevant(job_id, body.is_irrelevant)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return JSONResponse(_job_to_response_dict(job))

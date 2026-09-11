@@ -387,3 +387,14 @@ def init_db():
             conn.commit()
         except Exception:
             pass
+        # Mark-irrelevant feature migrations
+        try:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN is_irrelevant BOOLEAN NOT NULL DEFAULT 0"))
+            conn.commit()
+        except Exception:
+            pass
+        try:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN marked_irrelevant_at DATETIME"))
+            conn.commit()
+        except Exception:
+            pass

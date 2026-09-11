@@ -94,6 +94,8 @@ class Job(Base):
     is_rejected = Column(Boolean, default=False, nullable=False, server_default="0")
     rejected_at = Column(DateTime, nullable=True)
     rejected_by_rule_id = Column(Integer, ForeignKey("reject_rules.id", ondelete="SET NULL"), nullable=True)
+    is_irrelevant = Column(Boolean, default=False, nullable=False, server_default="0")
+    marked_irrelevant_at = Column(DateTime, nullable=True)
     applied_at = Column(DateTime, nullable=True)
     scraped_at = Column(DateTime, server_default=func.now(), nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)

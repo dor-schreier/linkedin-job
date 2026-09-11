@@ -663,6 +663,17 @@ export function useToggleJobTarget() {
   })
 }
 
+export function useMarkIrrelevant() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ jobId, isIrrelevant }: { jobId: number; isIrrelevant: boolean }) =>
+      apiFetch(`/api/jobs/${jobId}/irrelevant`, { method: 'POST', body: JSON.stringify({ is_irrelevant: isIrrelevant }) }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['jobs'] })
+    },
+  })
+}
+
 export function useRecomputeSimilarity() {
   const qc = useQueryClient()
   return useMutation({

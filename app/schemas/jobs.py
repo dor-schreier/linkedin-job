@@ -46,6 +46,7 @@ class JobResponse(BaseModel):
     user_rating: Optional[int] = None
     is_active: bool
     is_rejected: bool
+    is_irrelevant: bool = False
     applied_at: Optional[datetime] = None
     scraped_at: datetime
     sector: Optional[str] = None
